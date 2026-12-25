@@ -67,6 +67,11 @@ pub(crate) fn normalize_block(value: Option<&str>) -> String {
 ///
 /// Rejects leading `/`, `..` traversal segments, NUL bytes, and backslashes.
 pub fn parse_file_path_and_range(raw: &str) -> Result<(String, Option<LineRange>), ForgeError> {
+    if raw.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
+        return Err(ForgeError::InvalidArgument(
+            "repository file path contains forbidden control characters".to_owned(),
+        ));
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "." {
         return Ok((String::new(), None));
@@ -76,7 +81,7 @@ pub fn parse_file_path_and_range(raw: &str) -> Result<(String, Option<LineRange>
             "repository file path must be relative (must not start with '/')".to_owned(),
         ));
     }
-    if trimmed.contains('\0') || trimmed.contains('\\') {
+    if trimmed.contains('\\') {
         return Err(ForgeError::InvalidArgument(
             "repository file path contains forbidden characters".to_owned(),
         ));
@@ -369,7 +374,14 @@ pub fn strip_ansi_and_gitlab_markers(raw: &str) -> String {
                     continue;
                 }
                 Some(_) => {
-                    pos = pos.saturating_add(2);
+                    let after_esc = pos.saturating_add(1);
+                    if let Some(next_char) =
+                        raw.get(after_esc..).and_then(|rest| rest.chars().next())
+                    {
+                        pos = after_esc.saturating_add(next_char.len_utf8());
+                    } else {
+                        break;
+                    }
                     continue;
                 }
                 None => break,
@@ -600,5 +612,31 @@ mod tests {
         assert!(!clean.contains("section_start"));
         assert!(clean.contains("Compiling ok"));
         assert!(clean.contains("Done"));
+    }
+
+    #[test]
+    fn strip_ansi_and_gitlab_markers_preserves_text_after_escape_followed_by_multibyte_utf8() {
+        let raw = concat!(
+            "before ",
+            "\x1bé",
+            "two-byte ",
+            "\x1b中",
+            "three-byte ",
+            "\x1b😀",
+            "four-byte ",
+            "\x1bM",
+            "ascii-esc ",
+            "\x1b[32mgreen\x1b[0m\n",
+            "final line ✓\x1b😀"
+        );
+        let clean = strip_ansi_and_gitlab_markers(raw);
+        assert_eq!(
+            clean,
+            "before two-byte three-byte four-byte ascii-esc green\nfinal line ✓"
+        );
+        assert!(!clean.contains('\x1b'));
+
+        // Trailing lone ESC terminates cleanly without corrupting preceding text.
+        assert_eq!(strip_ansi_and_gitlab_markers("tail ok\x1b"), "tail ok");
     }
 }

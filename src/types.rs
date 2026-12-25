@@ -1,6 +1,8 @@
 //! Strongly typed forge identifiers, repository references, secret bindings, and resource bounds
 //! (`CS-27`, `CS-36`, `CS-37`, `CS-82`, `R19`).
 
+mod validation;
+
 use std::fmt;
 
 use oms_contracts::{
@@ -8,10 +10,13 @@ use oms_contracts::{
 };
 use oms_sdk::SdkError;
 use oms_security_runtime::BrokerSecretEntry;
-use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use serde::{Deserialize, Deserializer, Serialize, de};
 use url::Url;
 
+pub(crate) use self::validation::{
+    encode_path_segment, validate_git_ref, validate_gitlab_discussion_id,
+};
+use self::validation::{looks_like_host, validate_host_token, validate_repo_segment};
 use crate::error::ForgeError;
 
 /// Default page size requested from GitHub and GitLab REST APIs.
@@ -73,43 +78,6 @@ pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 30_000;
 
 /// Hard maximum request timeout in milliseconds (120 seconds, `CS-37`).
 pub const HARD_MAX_REQUEST_TIMEOUT_MS: u64 = 120_000;
-
-/// Strict URL path-segment percent-encoding set (RFC 3986 unreserved characters left unencoded).
-pub(crate) const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &CONTROLS
-    .add(b' ')
-    .add(b'!')
-    .add(b'"')
-    .add(b'#')
-    .add(b'$')
-    .add(b'%')
-    .add(b'&')
-    .add(b'\'')
-    .add(b'(')
-    .add(b')')
-    .add(b'*')
-    .add(b'+')
-    .add(b',')
-    .add(b'/')
-    .add(b':')
-    .add(b';')
-    .add(b'<')
-    .add(b'=')
-    .add(b'>')
-    .add(b'?')
-    .add(b'@')
-    .add(b'[')
-    .add(b'\\')
-    .add(b']')
-    .add(b'^')
-    .add(b'`')
-    .add(b'{')
-    .add(b'|')
-    .add(b'}');
-
-/// Percent-encode a single URL path segment (encodes `/` as `%2F` as required by GitLab API v4).
-pub(crate) fn encode_path_segment(segment: &str) -> String {
-    utf8_percent_encode(segment, PATH_SEGMENT_ENCODE_SET).to_string()
-}
 
 /// Supported code hosting forge platforms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -481,59 +449,6 @@ impl fmt::Display for GitLabProjectRef {
     }
 }
 
-fn looks_like_host(segment: &str) -> bool {
-    segment.contains('.') || segment.contains(':') || segment.eq_ignore_ascii_case("localhost")
-}
-
-fn validate_repo_segment(segment: &str, label: &str) -> Result<(), ForgeError> {
-    if segment.is_empty() || segment == "." || segment == ".." {
-        return Err(ForgeError::invalid_argument(format!(
-            "{label} `{segment}` is invalid"
-        )));
-    }
-    if segment.len() > 255 {
-        return Err(ForgeError::invalid_argument(format!(
-            "{label} exceeds maximum length of 255 bytes"
-        )));
-    }
-    let valid = segment
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
-    if !valid {
-        return Err(ForgeError::invalid_argument(format!(
-            "{label} `{segment}` contains unsupported characters"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_host_token(host: &str) -> Result<(), ForgeError> {
-    if host.is_empty() || host.len() > 255 {
-        return Err(ForgeError::invalid_argument(
-            "forge host must be between 1 and 255 characters",
-        ));
-    }
-    if host == "."
-        || host == ".."
-        || host.starts_with('.')
-        || host.ends_with('.')
-        || host.contains("..")
-    {
-        return Err(ForgeError::invalid_argument(format!(
-            "forge host `{host}` is invalid"
-        )));
-    }
-    let valid_chars = host.bytes().all(|byte| {
-        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b':' | b'[' | b']')
-    });
-    if !valid_chars || !host.bytes().any(|byte| byte.is_ascii_alphanumeric()) {
-        return Err(ForgeError::invalid_argument(format!(
-            "forge host `{host}` contains forbidden characters"
-        )));
-    }
-    Ok(())
-}
-
 /// Fencing epochs propagated from [`ToolInvocation`] into brokered HTTP requests (`R13`, `B3`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ForgeFencingEpochs {
@@ -634,7 +549,7 @@ pub fn github_broker_secret_entry(
 ///
 /// Leaves `allowed_path_prefixes` origin-scoped so GitLab API v4 percent-encoded project and file
 /// paths (`%2F`) are accepted by `ScopedHttpCredentialBroker`, while `oms-tool-forge` enforces
-/// `/api/v4` path containment and rejects `..` / `%2e` / `%5c` traversal prior to dispatch.
+/// `/api/v4` path containment and rejects `..` / `..%2F` / `%2e` / `%5c` traversal prior to dispatch.
 pub fn gitlab_broker_secret_entry(
     handle: SecretHandleId,
     secret_value: impl Into<String>,

@@ -14,7 +14,7 @@ use super::{
 use crate::{
     error::ForgeError,
     format::{format_short_sha, push_kv},
-    types::{PaginationMeta, encode_path_segment},
+    types::{PaginationMeta, encode_path_segment, validate_git_ref},
 };
 
 pub(crate) async fn execute_ci_runs(
@@ -274,18 +274,17 @@ pub(crate) async fn execute_ci_checks(
     call: &GitHubCallContext<'_>,
     input: &GitHubInput,
 ) -> Result<(String, Value), ForgeError> {
-    let git_ref = input
+    let raw_ref = input
         .git_ref
         .as_deref()
         .or(input.head_sha.as_deref())
         .or(input.branch.as_deref())
-        .map(str::trim)
-        .filter(|val| !val.is_empty())
         .ok_or_else(|| {
             ForgeError::InvalidArgument(
                 "`ref` (commit SHA, branch, or tag) is required for `ci_checks`".to_owned(),
             )
         })?;
+    let git_ref = validate_git_ref(raw_ref)?;
     let encoded_ref = encode_path_segment(git_ref);
     let (per_page, _, item_cap) = call.pagination.resolve(input.limit, Some(1));
 

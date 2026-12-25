@@ -3275,3 +3275,721 @@ async fn pagination_stops_without_wasted_page_and_honors_github_ci_link_headers(
     github_server.abort();
     gitlab_server.abort();
 }
+
+#[tokio::test]
+async fn encoded_slash_path_traversal_is_blocked_in_origin_policy_and_untrusted_tool_arguments() {
+    // 1. Direct ForgeOriginPolicy::validate_and_resolve rejects encoded-slash `..%2F` traversal
+    //    on `/api/v3` and `/api/v4` origins while permitting legitimate `%2F`-encoded identifiers.
+    let resolver = StaticDnsResolver::new()
+        .with_record(
+            "gitlab.corp.example",
+            vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
+        )
+        .with_record(
+            "ghe.corp.example",
+            vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 35))],
+        );
+
+    let policy = ForgeOriginPolicy::new(
+        AllowedForgeOrigin::gitlab_self_hosted("https://gitlab.corp.example", None).unwrap(),
+    )
+    .with_allowed_origin(
+        AllowedForgeOrigin::github_enterprise("https://ghe.corp.example", None).unwrap(),
+    )
+    .with_resolver(Arc::new(resolver));
+
+    for traversal_url in [
+        "https://gitlab.corp.example/api/v4/..%2F..%2Fadmin",
+        "https://gitlab.corp.example/api/v4/..%2f..%2fadmin",
+        "https://gitlab.corp.example/api/v4/projects/team%2Fapp/repository/commits/..%2F..%2F..%2F..%2Fadmin",
+        "https://gitlab.corp.example/api/v4/..%252F..%252Fadmin",
+        "https://ghe.corp.example/api/v3/..%2F..%2Fadmin",
+        "https://ghe.corp.example/api/v3/%2F..",
+    ] {
+        let parsed = Url::parse(traversal_url).unwrap();
+        let err = policy.validate_and_resolve(&parsed).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ForgeError::OriginDenied {
+                    kind: ForgeHostViolationKind::PathTraversal,
+                    ..
+                }
+            ),
+            "expected PathTraversal for `{traversal_url}`, got {err:?}"
+        );
+    }
+
+    for valid_encoded_url in [
+        "https://gitlab.corp.example/api/v4/projects/group%2Fsubgroup%2Fapp/repository/files/src%2Flib.rs",
+        "https://gitlab.corp.example/api/v4/projects/team%2Fapp/repository/commits/feat%2Fbranch-1",
+        "https://ghe.corp.example/api/v3/repos/acme/widget/commits/feat%2Fbranch-1",
+    ] {
+        let parsed = Url::parse(valid_encoded_url).unwrap();
+        assert!(
+            policy.validate_and_resolve(&parsed).await.is_ok(),
+            "expected valid encoded URL `{valid_encoded_url}` to succeed"
+        );
+    }
+
+    // 2. Untrusted `ref` and `discussion_id` tool arguments fail closed with zero HTTP dispatches
+    //    even with broker-registered credentials, while valid slash branches still succeed.
+    let (base_url, recorded, server) = spawn_mock_server(Arc::new(|req| {
+        match (req.method.as_str(), req.target.as_str()) {
+            ("GET", "/api/v3/repos/acme/widget/commits/feat%2Fbranch-1") => MockReply::json(
+                "200 OK",
+                &json!({ "sha": "abcdef123456", "commit": { "message": "valid branch commit" } }),
+            ),
+            ("GET", path)
+                if path.starts_with(
+                    "/api/v3/repos/acme/widget/commits/feat%2Fbranch-1/check-runs",
+                ) =>
+            {
+                MockReply::json("200 OK", &json!({ "total_count": 0, "check_runs": [] }))
+            }
+            ("GET", "/api/v3/repos/acme/widget/commits/feat%2Fbranch-1/status") => {
+                MockReply::json("200 OK", &json!({ "state": "success", "statuses": [] }))
+            }
+            ("GET", path)
+                if path.starts_with(
+                    "/api/v4/projects/team%2Fapp/repository/commits/feat%2Fbranch-1",
+                ) =>
+            {
+                MockReply::json(
+                    "200 OK",
+                    &json!({ "id": "abcdef123456", "title": "valid gitlab branch commit" }),
+                )
+            }
+            other => MockReply::json(
+                "404 Not Found",
+                &json!({ "unexpected": format!("{other:?}") }),
+            ),
+        }
+    }))
+    .await;
+
+    let broker = Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap());
+    let github_handle = SecretHandleId::new("gh-path-guard").unwrap();
+    let gitlab_handle = SecretHandleId::new("gl-path-guard").unwrap();
+    broker
+        .register_secret(
+            github_broker_secret_entry(
+                github_handle.clone(),
+                "ghp_PathGuardSecretToken123456",
+                vec![base_url.clone()],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    broker
+        .register_secret(
+            gitlab_broker_secret_entry(
+                gitlab_handle.clone(),
+                "glpat-PathGuardSecretToken123456",
+                vec![base_url.clone()],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let github_origin = AllowedForgeOrigin::for_local_test(
+        &base_url,
+        "/api/v3",
+        Some(SecretBinding::github_bearer(github_handle)),
+    )
+    .unwrap();
+    let github_tool = GitHubTool::with_scoped_broker(
+        Arc::clone(&broker),
+        GitHubConfig::new(ForgeOriginPolicy::new(github_origin)),
+    );
+
+    let gitlab_origin = AllowedForgeOrigin::for_local_test(
+        &base_url,
+        "/api/v4",
+        Some(SecretBinding::gitlab_private_token(gitlab_handle)),
+    )
+    .unwrap();
+    let gitlab_tool = GitLabTool::with_scoped_broker(
+        broker,
+        GitLabConfig::new(ForgeOriginPolicy::new(gitlab_origin)),
+    );
+
+    for bad_github_args in [
+        json!({ "op": "commit_get", "repo": "acme/widget", "ref": "../../../../admin" }),
+        json!({ "op": "commit_get", "repo": "acme/widget", "commit_id": "..%2F..%2Fadmin" }),
+        json!({ "op": "commit_get", "repo": "acme/widget", "head_sha": "main\r\nX-Evil: 1" }),
+        json!({ "op": "ci_checks", "repo": "acme/widget", "ref": "../../../../admin" }),
+        json!({ "op": "ci_checks", "repo": "acme/widget", "branch": "..%2Fadmin" }),
+        json!({ "op": "ci_checks", "repo": "acme/widget", "head_sha": "main\0" }),
+    ] {
+        let err = github_tool
+            .execute(
+                mock_invocation("github", bad_github_args.clone()),
+                mock_ctx(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SdkError::InvalidArgument(_)),
+            "expected InvalidArgument for `{bad_github_args}`, got {err:?}"
+        );
+    }
+
+    for bad_gitlab_args in [
+        json!({ "op": "commit_get", "project": "team/app", "ref": "../../../../admin" }),
+        json!({ "op": "commit_get", "project": "team/app", "sha": "..%2F..%2Fadmin" }),
+        json!({ "op": "commit_get", "project": "team/app", "ref": "deadbeef\n" }),
+        json!({
+            "op": "mr_comment",
+            "project": "team/app",
+            "mr_iid": 5,
+            "discussion_id": "../../../../admin",
+            "body": "reply"
+        }),
+        json!({
+            "op": "mr_comment",
+            "project": "team/app",
+            "mr_iid": 5,
+            "discussion_id": "disc123\r\n",
+            "body": "reply"
+        }),
+        json!({
+            "op": "mr_comment",
+            "project": "team/app",
+            "mr_iid": 5,
+            "discussion_id": "\r\n",
+            "body": "reply"
+        }),
+        json!({
+            "op": "mr_review",
+            "project": "team/app",
+            "mr_iid": 5,
+            "review_action": "resolve",
+            "discussion_id": "../../../../admin"
+        }),
+        json!({
+            "op": "mr_review",
+            "project": "team/app",
+            "mr_iid": 5,
+            "review_action": "unresolve",
+            "discussion_id": "disc123\0"
+        }),
+    ] {
+        let err = gitlab_tool
+            .execute(
+                mock_invocation("gitlab", bad_gitlab_args.clone()),
+                mock_ctx(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SdkError::InvalidArgument(_)),
+            "expected InvalidArgument for `{bad_gitlab_args}`, got {err:?}"
+        );
+    }
+
+    // Zero HTTP requests were dispatched for any rejected traversal or control-byte argument.
+    assert_eq!(recorded.lock().unwrap().len(), 0);
+
+    // Valid slash-bearing branch refs still work end-to-end.
+    let github_commit = github_tool
+        .execute(
+            mock_invocation(
+                "github",
+                json!({ "op": "commit_get", "repo": "acme/widget", "ref": "feat/branch-1" }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(output_text(&github_commit).contains("valid branch commit"));
+
+    let github_checks = github_tool
+        .execute(
+            mock_invocation(
+                "github",
+                json!({ "op": "ci_checks", "repo": "acme/widget", "ref": "feat/branch-1" }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(output_text(&github_checks).contains("Combined status: success"));
+
+    let gitlab_commit = gitlab_tool
+        .execute(
+            mock_invocation(
+                "gitlab",
+                json!({ "op": "commit_get", "project": "team/app", "ref": "feat/branch-1" }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(output_text(&gitlab_commit).contains("valid gitlab branch commit"));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn unauthenticated_transport_synchronizes_response_size_limit_and_fails_fast_without_retries()
+{
+    let retry_policy = RetryPolicy::default()
+        .with_max_attempts(4)
+        .with_base_delay(Duration::from_millis(1))
+        .with_max_delay(Duration::from_millis(2));
+    let clock = Arc::new(FixedClock::new(1_700_000_000_000));
+
+    // 1. Raising max_response_bytes above the 2 MiB default allows a 2.5 MiB body, whereas the
+    //    default 2 MiB limit fails fast in 1 attempt without retrying.
+    let large_len = 2 * 1024 * 1024 + 512 * 1024;
+    let (large_url, large_log, large_server) = spawn_mock_server(Arc::new(move |req| {
+        if req.method == "HEAD" {
+            return MockReply {
+                status_line: "200 OK",
+                headers: vec![("Content-Length".to_owned(), "10485760".to_owned())],
+                body: Vec::new(),
+            };
+        }
+        match req.target.as_str() {
+            "/large" => MockReply::text("200 OK", "text/plain", vec![b'x'; large_len]),
+            "/medium" => MockReply::text("200 OK", "text/plain", vec![b'y'; 4096]),
+            "/small" => MockReply::text("200 OK", "text/plain", vec![b'z'; 128]),
+            other => MockReply::json("404 Not Found", &json!({ "unexpected": other })),
+        }
+    }))
+    .await;
+
+    let large_origin = AllowedForgeOrigin::for_local_test(&large_url, "", None).unwrap();
+    let large_policy = ForgeOriginPolicy::new(large_origin);
+
+    let default_transport = ForgeTransport::unauthenticated(large_policy.clone())
+        .with_retry_policy(retry_policy)
+        .with_clock(Arc::clone(&clock) as Arc<dyn oms_sdk::Clock>)
+        .with_sleeper(Arc::new(InstantRetrySleeper));
+
+    let make_req = |method: ForgeHttpMethod, path: &str| ForgeRequest {
+        method,
+        url: Url::parse(&format!("{large_url}{path}")).unwrap(),
+        headers: BTreeMap::new(),
+        body: Vec::new(),
+        secret: None,
+        timeout_ms: 5_000,
+        epochs: oms_tool_forge::ForgeFencingEpochs::default(),
+    };
+
+    let err_default = default_transport
+        .send(
+            oms_tool_forge::ForgeKind::GitHub,
+            make_req(ForgeHttpMethod::Get, "/large"),
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_default, ForgeError::MalformedResponse(_)),
+        "expected MalformedResponse on oversized GET, got {err_default:?}"
+    );
+    assert_eq!(
+        large_log.lock().unwrap().len(),
+        1,
+        "oversized GET must fail fast on attempt 1 without retries"
+    );
+
+    // Raising the limit above 2 MiB synchronizes ReqwestKeylessBroker so the 2.5 MiB body succeeds.
+    let raised_transport = default_transport
+        .clone()
+        .with_max_response_bytes(3 * 1024 * 1024);
+    assert_eq!(raised_transport.max_response_bytes(), 3 * 1024 * 1024);
+    assert_eq!(
+        default_transport.max_response_bytes(),
+        oms_tool_forge::DEFAULT_MAX_RESPONSE_BYTES
+    );
+    let raised_resp = raised_transport
+        .send(
+            oms_tool_forge::ForgeKind::GitHub,
+            make_req(ForgeHttpMethod::Get, "/large"),
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(raised_resp.body.len(), large_len);
+
+    // Lowering the limit below 2 MiB rejects a 4 KiB Content-Length response in 1 attempt and
+    // leaves cloned transports independent.
+    large_log.lock().unwrap().clear();
+    let lowered_transport = default_transport.clone().with_max_response_bytes(512);
+    let err_lowered = lowered_transport
+        .send(
+            oms_tool_forge::ForgeKind::GitHub,
+            make_req(ForgeHttpMethod::Get, "/medium"),
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_lowered, ForgeError::MalformedResponse(_)),
+        "expected MalformedResponse for lowered cap, got {err_lowered:?}"
+    );
+    assert_eq!(
+        large_log.lock().unwrap().len(),
+        1,
+        "lowered cap must fail fast without retrying"
+    );
+
+    // Cloned transport with tighter 16-byte limit does not affect the original transport's cap.
+    let tiny_transport = lowered_transport.clone().with_max_response_bytes(16);
+    assert!(
+        lowered_transport
+            .send(
+                oms_tool_forge::ForgeKind::GitHub,
+                make_req(ForgeHttpMethod::Get, "/small"),
+                &CancelSignal::never(),
+            )
+            .await
+            .is_ok()
+    );
+    assert!(matches!(
+        tiny_transport
+            .send(
+                oms_tool_forge::ForgeKind::GitHub,
+                make_req(ForgeHttpMethod::Get, "/small"),
+                &CancelSignal::never(),
+            )
+            .await
+            .unwrap_err(),
+        ForgeError::MalformedResponse(_)
+    ));
+
+    // ScopedHttpCredentialBroker oversized GET also fails fast in 1 attempt without retrying.
+    large_log.lock().unwrap().clear();
+    let scoped_broker = Arc::new(
+        ScopedHttpCredentialBroker::new(LiveEpochFence::initial())
+            .unwrap()
+            .with_max_response_bytes(512),
+    );
+    let scoped_transport = ForgeTransport::with_scoped_broker(scoped_broker, large_policy.clone())
+        .with_retry_policy(retry_policy)
+        .with_clock(Arc::clone(&clock) as Arc<dyn oms_sdk::Clock>)
+        .with_sleeper(Arc::new(InstantRetrySleeper));
+    let err_scoped = scoped_transport
+        .send(
+            oms_tool_forge::ForgeKind::GitHub,
+            make_req(ForgeHttpMethod::Get, "/medium"),
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_scoped, ForgeError::MalformedResponse(_)),
+        "expected MalformedResponse from ScopedHttpCredentialBroker cap, got {err_scoped:?}"
+    );
+    assert_eq!(
+        large_log.lock().unwrap().len(),
+        1,
+        "ScopedHttpCredentialBroker oversized GET must not retry"
+    );
+
+    // 2. Streaming chunked response (no Content-Length) aborts early at the lowered cap without
+    //    buffering up to 2 MiB and without retrying.
+    let chunked_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let chunked_addr = chunked_listener.local_addr().unwrap();
+    let chunked_url = format!("http://127.0.0.1:{}", chunked_addr.port());
+    let chunked_attempts = Arc::new(AtomicUsize::new(0));
+    let chunked_bytes_written = Arc::new(AtomicUsize::new(0));
+    let chunked_attempts_srv = Arc::clone(&chunked_attempts);
+    let chunked_bytes_srv = Arc::clone(&chunked_bytes_written);
+
+    let chunked_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _peer)) = chunked_listener.accept().await else {
+                break;
+            };
+            chunked_attempts_srv.fetch_add(1, Ordering::SeqCst);
+            let bytes_counter = Arc::clone(&chunked_bytes_srv);
+            tokio::spawn(async move {
+                let mut req_buf = [0u8; 1024];
+                if socket.read(&mut req_buf).await.is_err() {
+                    return;
+                }
+                let head =
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                if socket.write_all(head).await.is_err() {
+                    return;
+                }
+                let chunk_frame = format!("400\r\n{}\r\n", "a".repeat(1024));
+                for _ in 0..3072 {
+                    if socket.write_all(chunk_frame.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    bytes_counter.fetch_add(1024, Ordering::SeqCst);
+                    tokio::task::yield_now().await;
+                }
+            });
+        }
+    });
+
+    let chunked_origin = AllowedForgeOrigin::for_local_test(&chunked_url, "", None).unwrap();
+    let chunked_transport = ForgeTransport::unauthenticated(ForgeOriginPolicy::new(chunked_origin))
+        .with_max_response_bytes(512)
+        .with_retry_policy(retry_policy)
+        .with_clock(Arc::clone(&clock) as Arc<dyn oms_sdk::Clock>)
+        .with_sleeper(Arc::new(InstantRetrySleeper));
+
+    let err_chunked = chunked_transport
+        .send(
+            oms_tool_forge::ForgeKind::GitHub,
+            ForgeRequest {
+                method: ForgeHttpMethod::Get,
+                url: Url::parse(&format!("{chunked_url}/stream")).unwrap(),
+                headers: BTreeMap::new(),
+                body: Vec::new(),
+                secret: None,
+                timeout_ms: 5_000,
+                epochs: oms_tool_forge::ForgeFencingEpochs::default(),
+            },
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_chunked, ForgeError::MalformedResponse(_)),
+        "expected MalformedResponse on oversized chunked stream, got {err_chunked:?}"
+    );
+    assert_eq!(
+        chunked_attempts.load(Ordering::SeqCst),
+        1,
+        "oversized chunked GET must fail fast without retrying"
+    );
+    assert!(
+        chunked_bytes_written.load(Ordering::SeqCst) < oms_tool_forge::DEFAULT_MAX_RESPONSE_BYTES,
+        "chunked stream should terminate well before default 2 MiB cap"
+    );
+
+    // 3. HEAD response announcing a large Content-Length carries zero body bytes and succeeds;
+    //    a genuine transient mid-body connection drop on GET still retries and succeeds.
+    let head_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let head_addr = head_listener.local_addr().unwrap();
+    let head_url = format!("http://127.0.0.1:{}", head_addr.port());
+    let drop_attempts = Arc::new(AtomicUsize::new(0));
+    let drop_attempts_srv = Arc::clone(&drop_attempts);
+    let head_and_drop_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _peer)) = head_listener.accept().await else {
+                break;
+            };
+            let counter = Arc::clone(&drop_attempts_srv);
+            tokio::spawn(async move {
+                let mut req_buf = [0u8; 1024];
+                let Ok(read_n) = socket.read(&mut req_buf).await else {
+                    return;
+                };
+                let head_str = String::from_utf8_lossy(&req_buf[..read_n]);
+                if head_str.starts_with("HEAD ") {
+                    let reply =
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 10485760\r\nConnection: close\r\n\r\n";
+                    if socket.write_all(reply).await.is_err() {
+                        return;
+                    }
+                    drop(socket.shutdown().await);
+                    return;
+                }
+                let attempt = counter.fetch_add(1, Ordering::SeqCst);
+                if attempt == 0 {
+                    // Truncated body triggers genuine transient ConnectionLost.
+                    let partial =
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\nhalf";
+                    drop(socket.write_all(partial).await);
+                    drop(socket);
+                } else {
+                    let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                    if socket.write_all(ok).await.is_err() {
+                        return;
+                    }
+                    drop(socket.shutdown().await);
+                }
+            });
+        }
+    });
+
+    let head_origin = AllowedForgeOrigin::for_local_test(&head_url, "", None).unwrap();
+    let head_transport = ForgeTransport::unauthenticated(ForgeOriginPolicy::new(head_origin))
+        .with_max_response_bytes(512)
+        .with_retry_policy(retry_policy)
+        .with_clock(clock)
+        .with_sleeper(Arc::new(InstantRetrySleeper));
+
+    let head_resp = head_transport
+        .send(
+            oms_tool_forge::ForgeKind::GitHub,
+            ForgeRequest {
+                method: ForgeHttpMethod::Head,
+                url: Url::parse(&format!("{head_url}/asset")).unwrap(),
+                headers: BTreeMap::new(),
+                body: Vec::new(),
+                secret: None,
+                timeout_ms: 5_000,
+                epochs: oms_tool_forge::ForgeFencingEpochs::default(),
+            },
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(head_resp.status, 200);
+    assert_eq!(head_resp.body.len(), 0);
+
+    let recovered = head_transport
+        .send(
+            oms_tool_forge::ForgeKind::GitHub,
+            ForgeRequest {
+                method: ForgeHttpMethod::Get,
+                url: Url::parse(&format!("{head_url}/flaky")).unwrap(),
+                headers: BTreeMap::new(),
+                body: Vec::new(),
+                secret: None,
+                timeout_ms: 5_000,
+                epochs: oms_tool_forge::ForgeFencingEpochs::default(),
+            },
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(recovered.body, b"ok");
+    assert_eq!(drop_attempts.load(Ordering::SeqCst), 2);
+
+    large_server.abort();
+    chunked_server.abort();
+    head_and_drop_server.abort();
+}
+
+#[tokio::test]
+async fn local_test_origin_enforces_loopback_hosts_and_blocks_non_loopback_plaintext_http() {
+    for non_loopback_url in [
+        "http://api.github.com",
+        "http://evil.example:8080",
+        "http://10.0.0.1:8080",
+        "http://169.254.169.254",
+        "http://0.0.0.0:8080",
+        "http://[::ffff:127.0.0.1]:8080",
+        "http://sub.localhost:8080",
+        "http://localhost.localdomain:8080",
+        "https://api.github.com",
+    ] {
+        let err = AllowedForgeOrigin::for_local_test(non_loopback_url, "", None).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ForgeError::OriginDenied {
+                    kind: ForgeHostViolationKind::OriginNotAllowed,
+                    ..
+                }
+            ),
+            "expected OriginNotAllowed for `{non_loopback_url}`, got {err:?}"
+        );
+    }
+
+    for valid_loopback_url in [
+        "http://127.0.0.1:8080",
+        "http://127.1.2.3:8080",
+        "http://[::1]:8080",
+        "http://localhost:8080",
+        "http://LOCALHOST.:8080",
+        "https://127.0.0.1:8443",
+    ] {
+        assert!(
+            AllowedForgeOrigin::for_local_test(valid_loopback_url, "", None).is_ok(),
+            "expected loopback origin `{valid_loopback_url}` to succeed"
+        );
+    }
+
+    // Defense-in-depth: even if `localhost` resolves to a non-loopback public IP via DNS,
+    // plaintext `http://` is still refused fail-closed.
+    let localhost_origin =
+        AllowedForgeOrigin::for_local_test("http://localhost:8080", "", None).unwrap();
+    let poisoned_policy = ForgeOriginPolicy::new(localhost_origin.clone()).with_resolver(Arc::new(
+        StaticDnsResolver::new().with_record(
+            "localhost",
+            vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
+        ),
+    ));
+    let poisoned_err = poisoned_policy
+        .validate_and_resolve(&Url::parse("http://localhost:8080/repos/a/b").unwrap())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            poisoned_err,
+            ForgeError::OriginDenied {
+                kind: ForgeHostViolationKind::DisallowedScheme,
+                ..
+            }
+        ),
+        "expected DisallowedScheme for non-loopback http://localhost resolution, got {poisoned_err:?}"
+    );
+
+    let healthy_policy = ForgeOriginPolicy::new(localhost_origin).with_resolver(Arc::new(
+        StaticDnsResolver::new().with_record("localhost", vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+    ));
+    assert!(
+        healthy_policy
+            .validate_and_resolve(&Url::parse("http://localhost:8080/repos/a/b").unwrap())
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn gitlab_ci_job_log_preserves_remaining_log_lines_after_escape_and_multibyte_utf8() {
+    let trace = concat!(
+        "\x1b[0Ksection_start:1700000:test\r",
+        "step 1 ok\n",
+        "marker \x1b😀after-emoji\n",
+        "marker \x1b中after-cjk\n",
+        "marker \x1béafter-latin\n",
+        "\x1b[32mFINAL PASS\x1b[0m\n",
+        "\x1b[0Ksection_end:1700000:test\r"
+    );
+    let (base_url, _log, server) = spawn_mock_server(Arc::new(move |req| {
+        let proj = "/api/v4/projects/team%2Fapp";
+        match req.target.as_str() {
+            path if path == format!("{proj}/jobs/77") => MockReply::json(
+                "200 OK",
+                &json!({ "id": 77, "name": "utf8-log", "status": "success", "stage": "test" }),
+            ),
+            path if path == format!("{proj}/jobs/77/trace") => {
+                MockReply::text("200 OK", "text/plain", trace.as_bytes().to_vec())
+            }
+            other => MockReply::json("404 Not Found", &json!({ "unexpected": other })),
+        }
+    }))
+    .await;
+
+    let origin = AllowedForgeOrigin::for_local_test(&base_url, "/api/v4", None).unwrap();
+    let config = GitLabConfig::new(ForgeOriginPolicy::new(origin));
+    let tool = GitLabTool::new(
+        Arc::new(ForgeTransport::unauthenticated(
+            config.origin_policy.clone(),
+        )),
+        config,
+    );
+
+    let out = tool
+        .execute(
+            mock_invocation(
+                "gitlab",
+                json!({ "op": "ci_job_log", "project": "team/app", "job_id": 77 }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    let text = output_text(&out);
+    assert!(text.contains("step 1 ok"), "{text}");
+    assert!(text.contains("marker after-emoji"), "{text}");
+    assert!(text.contains("marker after-cjk"), "{text}");
+    assert!(text.contains("marker after-latin"), "{text}");
+    assert!(text.contains("FINAL PASS"), "{text}");
+    assert!(!text.contains('\x1b'), "{text}");
+
+    server.abort();
+}

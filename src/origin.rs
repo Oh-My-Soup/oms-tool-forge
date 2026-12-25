@@ -240,18 +240,33 @@ impl AllowedForgeOrigin {
         Ok(origin)
     }
 
-    /// **Test-only** constructor for offline local mock servers (`http://127.0.0.1:<port>` or
-    /// `http://localhost:<port>`).
+    /// **Test-only** constructor for offline local mock servers (`http://127.0.0.1:<port>`,
+    /// `http://[::1]:<port>`, or `http://localhost:<port>`).
     ///
-    /// Permits plaintext `http` and direct loopback while continuing to block RFC 1918 private
-    /// networks, link-local/cloud metadata (`169.254.0.0/16`, `fe80::/10`), multicast,
-    /// unspecified, and IPv4-mapped IPv6 bypasses.
+    /// Rejects non-loopback hosts fail-closed. Permits plaintext `http` strictly to loopback
+    /// targets (`127.0.0.0/8`, `::1`, or `localhost` resolving to loopback) while continuing to
+    /// block RFC 1918 private networks, link-local/cloud metadata (`169.254.0.0/16`, `fe80::/10`),
+    /// multicast, unspecified, and IPv4-mapped IPv6 bypasses.
     pub fn for_local_test(
         base_url: &str,
         api_base_path: &str,
         secret: Option<SecretBinding>,
     ) -> Result<Self, ForgeError> {
         let parsed = parse_origin_url(base_url, true)?;
+        let is_loopback_host = match parsed.host() {
+            Some(Host::Ipv4(addr)) => addr.is_loopback(),
+            Some(Host::Ipv6(addr)) => addr.is_loopback(),
+            Some(Host::Domain(domain)) => normalize_hostname(domain) == "localhost",
+            None => false,
+        };
+        if !is_loopback_host {
+            return Err(ForgeError::origin_denied(
+                ForgeHostViolationKind::OriginNotAllowed,
+                format!(
+                    "local test origin `{base_url}` must target a loopback host (`127.0.0.0/8`, `[::1]`, or `localhost`)"
+                ),
+            ));
+        }
         let host = normalized_url_host(&parsed)?;
         let port = url_port(&parsed)?;
         let scheme = parsed.scheme().to_owned();
@@ -613,6 +628,14 @@ impl ForgeOriginPolicy {
                     allowed.allow_private_network,
                     allowed.allow_loopback_for_tests,
                 )?;
+                if url.scheme() == "http" && !ip_addr.is_loopback() {
+                    return Err(ForgeError::origin_denied(
+                        ForgeHostViolationKind::DisallowedScheme,
+                        format!(
+                            "plaintext `http://` is permitted only for loopback IP addresses; refused `{ip_addr}`"
+                        ),
+                    ));
+                }
                 vec![SocketAddr::new(ip_addr, port)]
             }
             Host::Ipv6(addr) => {
@@ -622,6 +645,14 @@ impl ForgeOriginPolicy {
                     allowed.allow_private_network,
                     allowed.allow_loopback_for_tests,
                 )?;
+                if url.scheme() == "http" && !ip_addr.is_loopback() {
+                    return Err(ForgeError::origin_denied(
+                        ForgeHostViolationKind::DisallowedScheme,
+                        format!(
+                            "plaintext `http://` is permitted only for loopback IP addresses; refused `{ip_addr}`"
+                        ),
+                    ));
+                }
                 vec![SocketAddr::new(ip_addr, port)]
             }
             Host::Domain(domain) => {
@@ -641,6 +672,15 @@ impl ForgeOriginPolicy {
                         allowed.allow_private_network,
                         allowed.allow_loopback_for_tests,
                     )?;
+                    if url.scheme() == "http" && !addr.ip().is_loopback() {
+                        return Err(ForgeError::origin_denied(
+                            ForgeHostViolationKind::DisallowedScheme,
+                            format!(
+                                "plaintext `http://` is permitted only for loopback IP addresses; refused `{}`",
+                                addr.ip()
+                            ),
+                        ));
+                    }
                 }
                 bounded
             }

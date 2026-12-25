@@ -13,7 +13,7 @@ use crate::{
         DecodedFile, decode_base64_file, format_short_sha, normalize_text,
         parse_file_path_and_range, push_kv, slice_file_lines,
     },
-    types::{TruncationLimits, encode_path_segment},
+    types::{TruncationLimits, encode_path_segment, validate_git_ref},
 };
 
 pub(crate) async fn execute_repo_get(
@@ -355,18 +355,17 @@ pub(crate) async fn execute_commit_get(
     call: &GitHubCallContext<'_>,
     input: &GitHubInput,
 ) -> Result<(String, Value), ForgeError> {
-    let git_ref = input
+    let raw_ref = input
         .git_ref
         .as_deref()
         .or(input.commit_id.as_deref())
         .or(input.head_sha.as_deref())
-        .map(str::trim)
-        .filter(|val| !val.is_empty())
         .ok_or_else(|| {
             ForgeError::InvalidArgument(
                 "`ref` (commit SHA, tag, or branch) is required for `commit_get`".to_owned(),
             )
         })?;
+    let git_ref = validate_git_ref(raw_ref)?;
     let api_path = call.repo_api_path(&format!("/commits/{}", encode_path_segment(git_ref)));
     let (commit, _) = call.get_json::<GhCommitApi>(&api_path, &[]).await?;
 

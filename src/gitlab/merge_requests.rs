@@ -16,7 +16,7 @@ use crate::{
         normalize_block, normalize_text, parse_and_filter_unified_diff, push_kv,
         truncate_output_with_limits,
     },
-    types::{TruncationLimits, encode_path_segment},
+    types::{TruncationLimits, encode_path_segment, validate_gitlab_discussion_id},
 };
 
 pub(crate) async fn execute_mr_list(
@@ -503,37 +503,40 @@ pub(crate) async fn execute_mr_comment(
         ));
     }
 
-    if let Some(disc_id) = input
-        .discussion_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|val| !val.is_empty())
-    {
-        let api_path = call.project_api_path(&format!(
-            "/merge_requests/{iid}/discussions/{}/notes",
-            encode_path_segment(disc_id)
-        ));
-        let note = call
-            .post_json::<GlNoteApi>(&api_path, Some(&json!({ "body": body })))
-            .await?;
-        let mut lines = vec![
-            format!("# Replied to Discussion on GitLab MR !{iid}"),
-            String::new(),
-        ];
-        push_kv(&mut lines, "Project", Some(call.project.project_path()));
-        push_kv(&mut lines, "Discussion ID", Some(disc_id));
-        if let Some(id) = note.id {
-            lines.push(format!("Note ID: {id}"));
+    if let Some(raw_disc_id) = input.discussion_id.as_deref() {
+        if raw_disc_id.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
+            return Err(ForgeError::invalid_argument(format!(
+                "invalid GitLab `discussion_id` `{raw_disc_id}`: must not contain control bytes"
+            )));
         }
-        let details = json!({
-            "op": "mr_comment",
-            "mode": "discussion_reply",
-            "project": call.project.project_path(),
-            "mr_iid": iid,
-            "discussion_id": disc_id,
-            "note": note,
-        });
-        return Ok((lines.join("\n"), details));
+        if !raw_disc_id.trim().is_empty() {
+            let disc_id = validate_gitlab_discussion_id(raw_disc_id)?;
+            let api_path = call.project_api_path(&format!(
+                "/merge_requests/{iid}/discussions/{}/notes",
+                encode_path_segment(disc_id)
+            ));
+            let note = call
+                .post_json::<GlNoteApi>(&api_path, Some(&json!({ "body": body })))
+                .await?;
+            let mut lines = vec![
+                format!("# Replied to Discussion on GitLab MR !{iid}"),
+                String::new(),
+            ];
+            push_kv(&mut lines, "Project", Some(call.project.project_path()));
+            push_kv(&mut lines, "Discussion ID", Some(disc_id));
+            if let Some(id) = note.id {
+                lines.push(format!("Note ID: {id}"));
+            }
+            let details = json!({
+                "op": "mr_comment",
+                "mode": "discussion_reply",
+                "project": call.project.project_path(),
+                "mr_iid": iid,
+                "discussion_id": disc_id,
+                "note": note,
+            });
+            return Ok((lines.join("\n"), details));
+        }
     }
 
     if input.resolvable == Some(true) && input.internal != Some(true) {
@@ -660,17 +663,13 @@ pub(crate) async fn execute_mr_review(
             Ok((lines.join("\n"), details))
         }
         "resolve" | "unresolve" => {
-            let disc_id = input
-                .discussion_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|val| !val.is_empty())
-                .ok_or_else(|| {
-                    ForgeError::InvalidArgument(
-                        "`discussion_id` is required when `review_action` is `resolve` or `unresolve`"
-                            .to_owned(),
-                    )
-                })?;
+            let raw_disc_id = input.discussion_id.as_deref().ok_or_else(|| {
+                ForgeError::InvalidArgument(
+                    "`discussion_id` is required when `review_action` is `resolve` or `unresolve`"
+                        .to_owned(),
+                )
+            })?;
+            let disc_id = validate_gitlab_discussion_id(raw_disc_id)?;
             let resolved = action == "resolve";
             let api_path = call.project_api_path(&format!(
                 "/merge_requests/{iid}/discussions/{}",

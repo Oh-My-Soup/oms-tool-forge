@@ -216,6 +216,11 @@ impl ReqwestKeylessBroker {
             max_response_bytes: max_response_bytes.clamp(1, HARD_MAX_RESPONSE_BYTES),
         }
     }
+
+    /// Configured maximum response body size in bytes (`CS-37`).
+    pub const fn max_response_bytes(&self) -> usize {
+        self.max_response_bytes
+    }
 }
 
 #[async_trait]
@@ -244,6 +249,7 @@ impl HttpCredentialBroker for ReqwestKeylessBroker {
             .map_err(SdkError::from)?;
 
         let method = parse_reqwest_method(&req.method)?;
+        let is_head_request = method == Method::HEAD;
         let timeout_ms = if req.timeout_ms == 0 {
             DEFAULT_REQUEST_TIMEOUT_MS
         } else {
@@ -331,6 +337,21 @@ impl HttpCredentialBroker for ReqwestKeylessBroker {
                 .or_insert_with(|| text.into_owned());
         }
 
+        if !is_head_request {
+            if let Some(content_len) = response.content_length() {
+                let exceeds = match usize::try_from(content_len) {
+                    Ok(len) => len > self.max_response_bytes,
+                    Err(_) => true,
+                };
+                if exceeds {
+                    return Err(SdkError::Internal(format!(
+                        "forge HTTP response exceeded limit of {} bytes (Content-Length: {content_len})",
+                        self.max_response_bytes
+                    )));
+                }
+            }
+        }
+
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|error| {
             let message =
@@ -342,7 +363,7 @@ impl HttpCredentialBroker for ReqwestKeylessBroker {
             }
         })? {
             if body.len().saturating_add(chunk.len()) > self.max_response_bytes {
-                return Err(SdkError::connection_lost(format!(
+                return Err(SdkError::Internal(format!(
                     "forge HTTP response exceeded limit of {} bytes",
                     self.max_response_bytes
                 )));
@@ -378,6 +399,7 @@ fn parse_reqwest_method(raw: &str) -> Result<Method, SdkError> {
 #[derive(Clone)]
 pub struct ForgeTransport {
     broker: Arc<dyn HttpCredentialBroker>,
+    is_keyless_broker: bool,
     origin_policy: ForgeOriginPolicy,
     retry_policy: RetryPolicy,
     clock: Arc<dyn Clock>,
@@ -404,6 +426,7 @@ impl ForgeTransport {
     pub fn new(broker: Arc<dyn HttpCredentialBroker>, origin_policy: ForgeOriginPolicy) -> Self {
         Self {
             broker,
+            is_keyless_broker: false,
             origin_policy,
             retry_policy: RetryPolicy::default(),
             clock: Arc::new(SystemClock),
@@ -430,7 +453,9 @@ impl ForgeTransport {
             origin_policy.clone(),
             DEFAULT_MAX_RESPONSE_BYTES,
         ));
-        Self::new(broker, origin_policy)
+        let mut transport = Self::new(broker, origin_policy);
+        transport.is_keyless_broker = true;
+        transport
     }
 
     /// Override the bounded retry policy for idempotent `GET`/`HEAD` requests.
@@ -452,15 +477,24 @@ impl ForgeTransport {
     }
 
     /// Override the maximum response body size in bytes (clamped to [`HARD_MAX_RESPONSE_BYTES`]).
-    pub const fn with_max_response_bytes(mut self, max_response_bytes: usize) -> Self {
-        self.max_response_bytes = if max_response_bytes == 0 {
-            1
-        } else if max_response_bytes > HARD_MAX_RESPONSE_BYTES {
-            HARD_MAX_RESPONSE_BYTES
-        } else {
-            max_response_bytes
-        };
+    ///
+    /// When constructed via [`Self::unauthenticated`], this also synchronizes the underlying
+    /// [`ReqwestKeylessBroker`] response cap so both raised and lowered bounds are enforced
+    /// directly during streaming (`CS-37`).
+    pub fn with_max_response_bytes(mut self, max_response_bytes: usize) -> Self {
+        self.max_response_bytes = max_response_bytes.clamp(1, HARD_MAX_RESPONSE_BYTES);
+        if self.is_keyless_broker {
+            self.broker = Arc::new(ReqwestKeylessBroker::new(
+                self.origin_policy.clone(),
+                self.max_response_bytes,
+            ));
+        }
         self
+    }
+
+    /// Configured maximum response body size in bytes (`CS-37`).
+    pub const fn max_response_bytes(&self) -> usize {
+        self.max_response_bytes
     }
 
     /// Override the default request timeout in milliseconds (clamped to [`HARD_MAX_REQUEST_TIMEOUT_MS`]).
@@ -658,6 +692,14 @@ fn classify_broker_reply(
     }
 }
 
+fn is_response_size_limit_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("response")
+        && lower.contains("exceeded")
+        && lower.contains("limit")
+        && lower.contains("bytes")
+}
+
 fn classify_broker_error(
     error: SdkError,
     retry_safe: bool,
@@ -676,6 +718,12 @@ fn classify_broker_error(
             }
         }
         SdkError::ConnectionLost(wire_err) => {
+            let detail = wire_err.to_string();
+            if is_response_size_limit_error(&detail) {
+                return PreDeltaAttemptOutcome::FatalError(ForgeError::MalformedResponse(
+                    scrub_forge_error_message(&detail),
+                ));
+            }
             let scrubbed = ForgeError::transport(format!("connection lost: {wire_err}"));
             if retry_safe {
                 PreDeltaAttemptOutcome::RetryableError {
@@ -686,6 +734,11 @@ fn classify_broker_error(
             } else {
                 PreDeltaAttemptOutcome::FatalError(scrubbed)
             }
+        }
+        SdkError::Internal(msg) if is_response_size_limit_error(&msg) => {
+            PreDeltaAttemptOutcome::FatalError(ForgeError::MalformedResponse(
+                scrub_forge_error_message(&msg),
+            ))
         }
         other => PreDeltaAttemptOutcome::FatalError(ForgeError::Sdk(other)),
     }

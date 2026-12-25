@@ -30,13 +30,21 @@ pub(super) fn validate_api_relative_path(path: &str) -> Result<(), ForgeError> {
         ));
     }
     let lower = path.to_ascii_lowercase();
-    if lower.contains("%2e") || lower.contains("%5c") || path.contains('\\') {
+    if lower.contains("%2e")
+        || lower.contains("%5c")
+        || lower.contains("%00")
+        || lower.contains("%252e")
+        || lower.contains("%255c")
+        || lower.contains("%2500")
+        || path.contains('\\')
+    {
         return Err(ForgeError::origin_denied(
             ForgeHostViolationKind::PathTraversal,
             "request path contains encoded traversal or backslash characters",
         ));
     }
-    if path.split('/').any(|segment| segment == "..") {
+    let normalized = lower.replace("%252f", "/").replace("%2f", "/");
+    if normalized.split('/').any(|segment| segment == "..") {
         return Err(ForgeError::origin_denied(
             ForgeHostViolationKind::PathTraversal,
             "request path contains `..` traversal segment",
