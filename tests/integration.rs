@@ -1,0 +1,2305 @@
+//! Comprehensive offline mock HTTP integration tests for `oms-tool-forge`.
+//!
+//! Exercises:
+//! - Real local `tokio::net::TcpListener` mock GitHub & GitLab API servers
+//! - Real `ScopedHttpCredentialBroker` (`reqwest` `rustls-tls`, `RedirectPolicy::DenyAll`,
+//!   `LiveEpochFence`, `StreamingLiteralRedactor`)
+//! - Full GitHub & GitLab issue, PR/MR, diff, repo/file/commit, and CI operations
+//! - Brokered credential injection, cross-origin secret isolation, and error/Debug redaction
+//! - Redirect denial, SSRF IP / metadata / IPv4-mapped IPv6 / unallowlisted origin blocking
+//! - Custom Enterprise / self-hosted allowlisted origins (including `/api/v3` and `/gitlab/api/v4`)
+//! - Replay-safe bounded retries via `oms-provider-support::retry` (reads retry, mutations never)
+//! - Bounded pagination, untrusted `Link` URL immunity, and UTF-8-safe output truncation
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    net::{IpAddr, Ipv4Addr},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use oms_contracts::{
+    ArtifactDigest, AuthorizationBinding, BranchId, CapabilityEpoch, CapabilitySpec, ContentBlock,
+    ContentDigest, LeaseEpoch, LogicalCallId, NetworkProtocol, PolicyEpoch, RedirectPolicy,
+    SecretHandleId, SessionId, ToolInvocation, TurnId,
+};
+use oms_provider_support::retry::RetryPolicy;
+use oms_sdk::{
+    CancelSignal, DenyAllHostCapProxy, EarlierSettled, FixedClock, ProgressReporter, SdkError,
+    Tool, ToolExecutionContext,
+};
+use oms_security_runtime::{LiveEpochFence, ScopedHttpCredentialBroker, StreamingLiteralRedactor};
+use oms_tool_forge::{
+    AllowedForgeOrigin, ForgeError, ForgeHostViolationKind, ForgeHttpMethod, ForgeOriginPolicy,
+    ForgeRequest, ForgeTransport, GitHubConfig, GitHubTool, GitLabConfig, GitLabTool,
+    InstantRetrySleeper, PaginationLimits, SecretBinding, StaticDnsResolver, TruncationLimits,
+    github_broker_secret_entry, gitlab_broker_secret_entry,
+};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+use url::Url;
+
+// ============================================================================
+// Offline Local TCP Mock HTTP Server Helper
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct RecordedHttpRequest {
+    method: String,
+    target: String,
+    headers: HashMap<String, String>,
+    body: String,
+}
+
+struct MockReply {
+    status_line: &'static str,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl MockReply {
+    fn json(status_line: &'static str, value: &Value) -> Self {
+        Self {
+            status_line,
+            headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+            body: serde_json::to_vec(value).unwrap(),
+        }
+    }
+
+    fn text(status_line: &'static str, content_type: &str, body: impl Into<Vec<u8>>) -> Self {
+        Self {
+            status_line,
+            headers: vec![("Content-Type".to_owned(), content_type.to_owned())],
+            body: body.into(),
+        }
+    }
+
+    fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+}
+
+type MockHandler = Arc<dyn Fn(&RecordedHttpRequest) -> MockReply + Send + Sync>;
+
+async fn spawn_mock_server(
+    handler: MockHandler,
+) -> (
+    String,
+    Arc<Mutex<Vec<RecordedHttpRequest>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let recorded_clone = Arc::clone(&recorded);
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _peer)) = listener.accept().await else {
+                break;
+            };
+            let route = Arc::clone(&handler);
+            let log = Arc::clone(&recorded_clone);
+            tokio::spawn(async move {
+                let mut buf = Vec::with_capacity(4096);
+                let mut chunk = [0u8; 2048];
+                let mut header_end = None;
+                let mut content_length = 0usize;
+
+                while buf.len() < 256 * 1024 {
+                    let Ok(read_n) = socket.read(&mut chunk).await else {
+                        return;
+                    };
+                    if read_n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..read_n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|win| win == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let head = String::from_utf8_lossy(&buf[..pos]);
+                            for line in head.lines().skip(1) {
+                                if let Some((name, val)) = line.split_once(':') {
+                                    if name.trim().eq_ignore_ascii_case("content-length") {
+                                        content_length = val.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if buf.len() >= end + content_length {
+                            break;
+                        }
+                    }
+                }
+
+                let Some(end) = header_end else {
+                    return;
+                };
+                let head = String::from_utf8_lossy(&buf[..end - 4]);
+                let mut lines = head.lines();
+                let req_line = lines.next().unwrap_or_default();
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("GET").to_owned();
+                let target = parts.next().unwrap_or("/").to_owned();
+
+                let mut headers = HashMap::new();
+                for line in lines {
+                    if let Some((name, val)) = line.split_once(':') {
+                        headers.insert(name.trim().to_ascii_lowercase(), val.trim().to_owned());
+                    }
+                }
+                let body_end = (end + content_length).min(buf.len());
+                let body = String::from_utf8_lossy(&buf[end..body_end]).into_owned();
+                let req = RecordedHttpRequest {
+                    method,
+                    target,
+                    headers,
+                    body,
+                };
+                log.lock().unwrap().push(req.clone());
+
+                let reply = route(&req);
+                let mut raw = format!(
+                    "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    reply.status_line,
+                    reply.body.len()
+                );
+                for (name, val) in &reply.headers {
+                    raw.push_str(name);
+                    raw.push_str(": ");
+                    raw.push_str(val);
+                    raw.push_str("\r\n");
+                }
+                raw.push_str("\r\n");
+
+                if socket.write_all(raw.as_bytes()).await.is_err() {
+                    return;
+                }
+                if socket.write_all(&reply.body).await.is_err() {
+                    return;
+                }
+                if socket.shutdown().await.is_err() {}
+            });
+        }
+    });
+
+    (base_url, recorded, handle)
+}
+
+fn mock_ctx() -> ToolExecutionContext {
+    ToolExecutionContext {
+        host_caps: Arc::new(DenyAllHostCapProxy::new("forge tool uses no host fs")),
+        progress: ProgressReporter::noop(LogicalCallId::initial()),
+        cancel: CancelSignal::never(),
+        earlier_settled: EarlierSettled::default(),
+    }
+}
+
+fn mock_invocation(tool_id: &str, args: Value) -> ToolInvocation {
+    ToolInvocation {
+        logical_call_id: LogicalCallId::initial(),
+        tool_id: tool_id.to_owned(),
+        arguments_json: args,
+        session_id: SessionId::initial(),
+        branch_id: BranchId::initial(),
+        turn_id: TurnId::initial(),
+        binding: None,
+        granted_capabilities: Vec::new(),
+    }
+}
+
+fn output_text(output: &oms_contracts::ToolOutput) -> &str {
+    match output.content_blocks.first() {
+        Some(ContentBlock::Text { text }) => text.as_str(),
+        other => panic!("expected text content block, got {other:?}"),
+    }
+}
+
+// ============================================================================
+// GitHub Integration Tests
+// ============================================================================
+
+#[tokio::test]
+async fn github_issue_lifecycle_lists_gets_creates_comments_and_closes_with_brokered_bearer_auth() {
+    let raw_token = "ghp_SecretGitHubTestToken9876543210";
+    let expected_auth = format!("Bearer {raw_token}");
+    let expected_auth_srv = expected_auth.clone();
+
+    let (base_url, recorded, server) = spawn_mock_server(Arc::new(move |req| {
+        if req.headers.get("authorization").map(String::as_str) != Some(expected_auth_srv.as_str()) {
+            return MockReply::json("401 Unauthorized", &json!({ "message": "bad credentials" }));
+        }
+        match (req.method.as_str(), req.target.as_str()) {
+            ("GET", path) if path.starts_with("/repos/acme/widget/issues?") => MockReply::json(
+                "200 OK",
+                &json!([
+                    {
+                        "number": 10,
+                        "title": "Fix race condition",
+                        "state": "open",
+                        "user": { "login": "alice" },
+                        "labels": [{ "name": "bug" }],
+                        "html_url": "https://github.com/acme/widget/issues/10"
+                    },
+                    {
+                        "number": 11,
+                        "title": "PR mixed into issues endpoint",
+                        "state": "open",
+                        "pull_request": { "url": "https://api.github.com/repos/acme/widget/pulls/11" }
+                    }
+                ]),
+            ),
+            ("GET", "/repos/acme/widget/issues/10") => MockReply::json(
+                "200 OK",
+                &json!({
+                    "number": 10,
+                    "title": "Fix race condition",
+                    "state": "open",
+                    "body": "Detailed repro steps.",
+                    "user": { "login": "alice" },
+                    "labels": [{ "name": "bug" }],
+                    "html_url": "https://github.com/acme/widget/issues/10"
+                }),
+            ),
+            ("GET", path) if path.starts_with("/repos/acme/widget/issues/10/comments") => {
+                MockReply::json(
+                    "200 OK",
+                    &json!([{
+                        "id": 9001,
+                        "body": "Confirmed on Linux.",
+                        "user": { "login": "bob" },
+                        "created_at": "2026-12-24T10:00:00Z"
+                    }]),
+                )
+            }
+            ("POST", "/repos/acme/widget/issues") => MockReply::json(
+                "201 Created",
+                &json!({
+                    "number": 42,
+                    "title": "Add forge tools",
+                    "state": "open",
+                    "html_url": "https://github.com/acme/widget/issues/42"
+                }),
+            ),
+            ("POST", "/repos/acme/widget/issues/42/comments") => MockReply::json(
+                "201 Created",
+                &json!({
+                    "id": 9002,
+                    "body": "Shipped in main.",
+                    "html_url": "https://github.com/acme/widget/issues/42#issuecomment-9002"
+                }),
+            ),
+            ("PATCH", "/repos/acme/widget/issues/42") => MockReply::json(
+                "200 OK",
+                &json!({
+                    "number": 42,
+                    "title": "Add forge tools",
+                    "state": "closed",
+                    "state_reason": "completed",
+                    "html_url": "https://github.com/acme/widget/issues/42"
+                }),
+            ),
+            other => MockReply::json("404 Not Found", &json!({ "unexpected": format!("{other:?}") })),
+        }
+    }))
+    .await;
+
+    let broker = Arc::new(
+        ScopedHttpCredentialBroker::new(LiveEpochFence::initial())
+            .unwrap()
+            .with_redactor(StreamingLiteralRedactor::with_default_limit(Vec::new()).unwrap()),
+    );
+    let handle = SecretHandleId::new("gh-main-token").unwrap();
+    broker
+        .register_secret(
+            github_broker_secret_entry(handle.clone(), raw_token, vec![base_url.clone()]).unwrap(),
+        )
+        .unwrap();
+
+    let origin = AllowedForgeOrigin::for_local_test(
+        &base_url,
+        "",
+        Some(SecretBinding::github_bearer(handle)),
+    )
+    .unwrap();
+    let config = GitHubConfig::new(ForgeOriginPolicy::new(origin));
+    let tool = GitHubTool::with_scoped_broker(broker, config);
+
+    // Zero raw tokens in Debug output of tool or config (`R19`, `CS-54`).
+    assert!(!format!("{tool:?}").contains(raw_token));
+
+    // issue_list filters out PR items mixed into GitHub's `/issues` endpoint.
+    let list_out = tool
+        .execute(
+            mock_invocation(
+                "github",
+                json!({ "op": "issue_list", "repo": "acme/widget", "state": "open", "labels": ["bug"] }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    let list_text = output_text(&list_out);
+    assert!(
+        list_text.contains("#10 [open] Fix race condition"),
+        "{list_text}"
+    );
+    assert!(
+        !list_text.contains("#11"),
+        "PR should be excluded from issue_list"
+    );
+    assert_eq!(list_out.details_json["issues"].as_array().unwrap().len(), 1);
+
+    // issue_get returns issue body + comments.
+    let get_out = tool
+        .execute(
+            mock_invocation(
+                "github",
+                json!({ "op": "issue_get", "repo": "acme/widget", "issue_number": 10 }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    let get_text = output_text(&get_out);
+    assert!(get_text.contains("Detailed repro steps."), "{get_text}");
+    assert!(get_text.contains("Confirmed on Linux."), "{get_text}");
+
+    // issue_create
+    let create_out = tool
+        .execute(
+            mock_invocation(
+                "github",
+                json!({
+                    "op": "issue_create",
+                    "repo": "acme/widget",
+                    "title": "Add forge tools",
+                    "body": "Track P1-22",
+                    "labels": ["enhancement"]
+                }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(output_text(&create_out).contains("#42"));
+
+    // issue_comment
+    let comment_out = tool
+        .execute(
+            mock_invocation(
+                "github",
+                json!({
+                    "op": "issue_comment",
+                    "repo": "acme/widget",
+                    "issue_number": 42,
+                    "body": "Working on it."
+                }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(output_text(&comment_out).contains("9002"));
+
+    // issue_close (with closing comment + state_reason)
+    let close_out = tool
+        .execute(
+            mock_invocation(
+                "github",
+                json!({
+                    "op": "issue_close",
+                    "repo": "acme/widget",
+                    "issue_number": 42,
+                    "body": "Closing after merge.",
+                    "state_reason": "completed"
+                }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(output_text(&close_out).contains("State: closed"));
+    assert!(output_text(&close_out).contains("State reason: completed"));
+
+    let requests = recorded.lock().unwrap();
+    assert!(requests.len() >= 6);
+    assert!(
+        requests
+            .iter()
+            .any(|req| req.method == "POST" && req.body.contains("Add forge tools"))
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|req| req.method == "PATCH" && req.body.contains("\"state\":\"closed\""))
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|req| req.headers.get("authorization").map(String::as_str)
+                == Some(expected_auth.as_str()))
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn github_pull_request_lifecycle_lists_gets_diffs_creates_comments_and_reviews() {
+    let sample_diff = concat!(
+        "diff --git a/src/lib.rs b/src/lib.rs\n",
+        "--- a/src/lib.rs\n",
+        "+++ b/src/lib.rs\n",
+        "@@ -1,2 +1,3 @@\n",
+        " pub fn hello() {}\n",
+        "+pub fn forge() {}\n",
+        "diff --git a/README.md b/README.md\n",
+        "--- a/README.md\n",
+        "+++ b/README.md\n",
+        "@@ -1 +1 @@\n",
+        "-old\n",
+        "+new\n",
+    );
+
+    let (base_url, _recorded, server) = spawn_mock_server(Arc::new(move |req| {
+        match (req.method.as_str(), req.target.as_str()) {
+            ("GET", path) if path.starts_with("/repos/acme/widget/pulls?") => MockReply::json(
+                "200 OK",
+                &json!([{
+                    "number": 7,
+                    "title": "Implement GitHub forge tool",
+                    "state": "open",
+                    "draft": false,
+                    "user": { "login": "alice" },
+                    "head": { "ref": "feat/forge", "sha": "abcdef123456" },
+                    "base": { "ref": "main", "sha": "111111222222" },
+                    "html_url": "https://github.com/acme/widget/pull/7"
+                }]),
+            ),
+            ("GET", "/repos/acme/widget/pulls/7") => {
+                if req.headers.get("accept").map(String::as_str)
+                    == Some("application/vnd.github.v3.diff")
+                {
+                    MockReply::text("200 OK", "text/plain", sample_diff.as_bytes().to_vec())
+                } else {
+                    MockReply::json(
+                        "200 OK",
+                        &json!({
+                            "number": 7,
+                            "title": "Implement GitHub forge tool",
+                            "state": "open",
+                            "draft": false,
+                            "merged": false,
+                            "mergeable_state": "clean",
+                            "body": "Adds structured REST API support.",
+                            "user": { "login": "alice" },
+                            "head": { "ref": "feat/forge", "sha": "abcdef123456" },
+                            "base": { "ref": "main" },
+                            "additions": 2,
+                            "deletions": 1,
+                            "html_url": "https://github.com/acme/widget/pull/7"
+                        }),
+                    )
+                }
+            }
+            ("GET", path) if path.starts_with("/repos/acme/widget/pulls/7/files") => {
+                MockReply::json(
+                    "200 OK",
+                    &json!([{ "filename": "src/lib.rs", "status": "modified", "additions": 1, "deletions": 0 }]),
+                )
+            }
+            ("GET", path) if path.starts_with("/repos/acme/widget/pulls/7/reviews") => {
+                MockReply::json(
+                    "200 OK",
+                    &json!([{ "id": 501, "state": "APPROVED", "body": "LGTM", "user": { "login": "carol" } }]),
+                )
+            }
+            ("GET", path) if path.starts_with("/repos/acme/widget/issues/7/comments") => {
+                MockReply::json("200 OK", &json!([]))
+            }
+            ("GET", path) if path.starts_with("/repos/acme/widget/pulls/7/comments") => {
+                MockReply::json(
+                    "200 OK",
+                    &json!([{
+                        "id": 601,
+                        "path": "src/lib.rs",
+                        "line": 2,
+                        "body": "Nice helper",
+                        "user": { "login": "carol" }
+                    }]),
+                )
+            }
+            ("POST", "/repos/acme/widget/pulls") => MockReply::json(
+                "201 Created",
+                &json!({
+                    "number": 8,
+                    "title": "Follow-up PR",
+                    "state": "open",
+                    "html_url": "https://github.com/acme/widget/pull/8"
+                }),
+            ),
+            ("POST", "/repos/acme/widget/issues/7/comments") => MockReply::json(
+                "201 Created",
+                &json!({ "id": 701, "body": "General PR comment" }),
+            ),
+            ("POST", "/repos/acme/widget/pulls/7/comments") => MockReply::json(
+                "201 Created",
+                &json!({ "id": 702, "path": "src/lib.rs", "line": 2, "body": "Inline nit" }),
+            ),
+            ("POST", "/repos/acme/widget/pulls/7/reviews") => MockReply::json(
+                "200 OK",
+                &json!({ "id": 801, "state": "APPROVED", "body": "Ship it" }),
+            ),
+            other => MockReply::json("404 Not Found", &json!({ "unexpected": format!("{other:?}") })),
+        }
+    }))
+    .await;
+
+    let origin = AllowedForgeOrigin::for_local_test(&base_url, "", None).unwrap();
+    let config = GitHubConfig::new(ForgeOriginPolicy::new(origin));
+    let transport = Arc::new(ForgeTransport::unauthenticated(
+        config.origin_policy.clone(),
+    ));
+    let tool = GitHubTool::new(transport, config);
+
+    let pr_list = tool
+        .execute(
+            mock_invocation("github", json!({ "op": "pr_list", "repo": "acme/widget" })),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(output_text(&pr_list).contains("#7 [open] Implement GitHub forge tool"));
+
+    let pr_get = tool
+        .execute(
+            mock_invocation(
+                "github",
+                json!({ "op": "pr_get", "repo": "acme/widget", "pr_number": 7 }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    let get_txt = output_text(&pr_get);
+    assert!(
+        get_txt.contains("src/lib.rs [modified] (+1 -0)"),
+        "{get_txt}"
+    );
+    assert!(get_txt.contains("@carol [APPROVED]: LGTM"), "{get_txt}");
+    assert!(get_txt.contains("src/lib.rs:2"), "{get_txt}");
+
+    // Path-filtered diff includes only `src/lib.rs`.
+    let pr_diff = tool
+        .execute(
+            mock_invocation(
+                "github",
+                json!({ "op": "pr_diff", "repo": "acme/widget", "pr_number": 7, "path": "src/lib.rs" }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    let diff_txt = output_text(&pr_diff);
+    assert!(diff_txt.contains("+pub fn forge() {}"), "{diff_txt}");
+    assert!(!diff_txt.contains("README.md"), "{diff_txt}");
+
+    let pr_create = tool
+        .execute(
+            mock_invocation(
+                "github",
+                json!({
+                    "op": "pr_create",
+                    "repo": "acme/widget",
+                    "title": "Follow-up PR",
+                    "head": "feat/next",
+                    "base": "main",
+                    "draft": true
+                }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(output_text(&pr_create).contains("#8"));
+
+    let pr_comment_general = tool
+        .execute(
+            mock_invocation(
+                "github",
+                json!({ "op": "pr_comment", "repo": "acme/widget", "pr_number": 7, "body": "General PR comment" }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pr_comment_general.details_json["mode"], "issue_comment");
+
+    let pr_comment_inline = tool
+        .execute(
+            mock_invocation(
+                "github",
+                json!({
+                    "op": "pr_comment",
+                    "repo": "acme/widget",
+                    "pr_number": 7,
+                    "path": "src/lib.rs",
+                    "line": 2,
+                    "commit_id": "abcdef123456",
+                    "body": "Inline nit"
+                }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pr_comment_inline.details_json["mode"], "inline");
+
+    let pr_review = tool
+        .execute(
+            mock_invocation(
+                "github",
+                json!({
+                    "op": "pr_review",
+                    "repo": "acme/widget",
+                    "pr_number": 7,
+                    "review_event": "APPROVE",
+                    "body": "Ship it"
+                }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(output_text(&pr_review).contains("Review [APPROVE]"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn github_pr_diff_falls_back_to_paginated_files_api_on_http_not_acceptable() {
+    let (base_url, _recorded, server) = spawn_mock_server(Arc::new(|req| {
+        match (req.method.as_str(), req.target.as_str()) {
+            ("GET", "/repos/acme/big/pulls/99") => MockReply::json(
+                "406 Not Acceptable",
+                &json!({ "message": "Sorry, the diff exceeded the maximum number of lines (20000)." }),
+            ),
+            ("GET", path) if path.starts_with("/repos/acme/big/pulls/99/files") => MockReply::json(
+                "200 OK",
+                &json!([{
+                    "filename": "src/big.rs",
+                    "status": "added",
+                    "additions": 1,
+                    "deletions": 0,
+                    "patch": "@@ -0,0 +1 @@\n+pub const BIG: usize = 1;"
+                }]),
+            ),
+            other => MockReply::json("404 Not Found", &json!({ "unexpected": format!("{other:?}") })),
+        }
+    }))
+    .await;
+
+    let origin = AllowedForgeOrigin::for_local_test(&base_url, "", None).unwrap();
+    let config = GitHubConfig::new(ForgeOriginPolicy::new(origin));
+    let transport = Arc::new(ForgeTransport::unauthenticated(
+        config.origin_policy.clone(),
+    ));
+    let tool = GitHubTool::new(transport, config);
+
+    let out = tool
+        .execute(
+            mock_invocation(
+                "github",
+                json!({ "op": "pr_diff", "repo": "acme/big", "pr_number": 99 }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.details_json["used_files_fallback"], true);
+    assert!(output_text(&out).contains("+pub const BIG: usize = 1;"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn github_repo_file_directory_commit_and_ci_metadata_operations_work_end_to_end() {
+    let encoded_src = STANDARD.encode("line one\nline two\nline three\nline four\n");
+    let encoded_bin = STANDARD.encode(b"\x00\x01\x02binary");
+
+    let (base_url, _recorded, server) = spawn_mock_server(Arc::new(move |req| {
+        match (req.method.as_str(), req.target.as_str()) {
+            ("GET", "/repos/acme/widget") => MockReply::json(
+                "200 OK",
+                &json!({
+                    "full_name": "acme/widget",
+                    "description": "Fast Rust widget",
+                    "visibility": "public",
+                    "default_branch": "main",
+                    "language": "Rust",
+                    "stargazers_count": 120,
+                    "forks_count": 14,
+                    "topics": ["rust", "oms"],
+                    "license": { "spdx_id": "MIT" },
+                    "html_url": "https://github.com/acme/widget"
+                }),
+            ),
+            ("GET", path) if path.starts_with("/repos/acme/widget/contents/src/lib.rs") => {
+                MockReply::json(
+                    "200 OK",
+                    &json!({
+                        "name": "lib.rs",
+                        "path": "src/lib.rs",
+                        "type": "file",
+                        "sha": "abc123",
+                        "size": 37,
+                        "encoding": "base64",
+                        "content": encoded_src
+                    }),
+                )
+            }
+            ("GET", path) if path.starts_with("/repos/acme/widget/contents/assets/logo.bin") => {
+                MockReply::json(
+                    "200 OK",
+                    &json!({
+                        "name": "logo.bin",
+                        "path": "assets/logo.bin",
+                        "type": "file",
+                        "size": 9,
+                        "encoding": "base64",
+                        "content": encoded_bin
+                    }),
+                )
+            }
+            ("GET", "/repos/acme/widget/contents/src") => MockReply::json(
+                "200 OK",
+                &json!([
+                    { "name": "lib.rs", "path": "src/lib.rs", "type": "file" },
+                    { "name": "sub", "path": "src/sub", "type": "dir" }
+                ]),
+            ),
+            ("GET", path) if path.starts_with("/repos/acme/widget/commits?") => MockReply::json(
+                "200 OK",
+                &json!([{
+                    "sha": "1234567890abcdef1234567890abcdef12345678",
+                    "author": { "login": "alice" },
+                    "commit": { "message": "feat: initial commit\n\nbody", "author": { "date": "2026-12-24T00:00:00Z" } }
+                }]),
+            ),
+            ("GET", "/repos/acme/widget/commits/1234567890") => MockReply::json(
+                "200 OK",
+                &json!({
+                    "sha": "1234567890abcdef1234567890abcdef12345678",
+                    "author": { "login": "alice" },
+                    "commit": { "message": "feat: initial commit" },
+                    "stats": { "additions": 20, "deletions": 2, "total": 22 },
+                    "files": [{ "filename": "src/lib.rs", "status": "added", "additions": 20, "deletions": 0 }]
+                }),
+            ),
+            ("GET", path) if path.starts_with("/repos/acme/widget/actions/runs?") => {
+                MockReply::json(
+                    "200 OK",
+                    &json!({
+                        "total_count": 1,
+                        "workflow_runs": [{
+                            "id": 555,
+                            "name": "CI",
+                            "status": "completed",
+                            "conclusion": "failure",
+                            "head_branch": "main",
+                            "head_sha": "1234567890abcdef",
+                            "event": "push"
+                        }]
+                    }),
+                )
+            }
+            ("GET", "/repos/acme/widget/actions/runs/555") => MockReply::json(
+                "200 OK",
+                &json!({
+                    "id": 555,
+                    "name": "CI",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "head_branch": "main",
+                    "head_sha": "1234567890abcdef"
+                }),
+            ),
+            ("GET", path) if path.starts_with("/repos/acme/widget/actions/runs/555/jobs") => {
+                MockReply::json(
+                    "200 OK",
+                    &json!({
+                        "total_count": 1,
+                        "jobs": [{
+                            "id": 901,
+                            "name": "cargo test",
+                            "status": "completed",
+                            "conclusion": "failure",
+                            "steps": [
+                                { "number": 1, "name": "Checkout", "status": "completed", "conclusion": "success" },
+                                { "number": 2, "name": "Run tests", "status": "completed", "conclusion": "failure" }
+                            ]
+                        }]
+                    }),
+                )
+            }
+            ("GET", path)
+                if path.starts_with("/repos/acme/widget/commits/1234567890/check-runs") =>
+            {
+                MockReply::json(
+                    "200 OK",
+                    &json!({
+                        "total_count": 1,
+                        "check_runs": [{ "id": 1, "name": "clippy", "status": "completed", "conclusion": "success" }]
+                    }),
+                )
+            }
+            ("GET", "/repos/acme/widget/commits/1234567890/status") => MockReply::json(
+                "200 OK",
+                &json!({
+                    "state": "success",
+                    "total_count": 1,
+                    "statuses": [{ "context": "ci/build", "state": "success", "description": "Passed" }]
+                }),
+            ),
+            other => MockReply::json("404 Not Found", &json!({ "unexpected": format!("{other:?}") })),
+        }
+    }))
+    .await;
+
+    let origin = AllowedForgeOrigin::for_local_test(&base_url, "", None).unwrap();
+    let config = GitHubConfig::new(ForgeOriginPolicy::new(origin));
+    let transport = Arc::new(ForgeTransport::unauthenticated(
+        config.origin_policy.clone(),
+    ));
+    let tool = GitHubTool::new(transport, config);
+
+    let repo_out = tool
+        .execute(
+            mock_invocation("github", json!({ "op": "repo_get", "repo": "acme/widget" })),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(output_text(&repo_out).contains("License: MIT"));
+    assert!(output_text(&repo_out).contains("Stars: 120"));
+
+    // Text file with `:2-3` line window.
+    let file_out = tool
+        .execute(
+            mock_invocation(
+                "github",
+                json!({ "op": "file_get", "repo": "acme/widget", "path": "src/lib.rs:2-3", "ref": "main" }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    let file_txt = output_text(&file_out);
+    assert!(file_txt.contains("2|line two\n3|line three"), "{file_txt}");
+    assert!(!file_txt.contains("1|line one"), "{file_txt}");
+
+    // Binary file safely withheld.
+    let bin_out = tool
+        .execute(
+            mock_invocation(
+                "github",
+                json!({ "op": "file_get", "repo": "acme/widget", "path": "assets/logo.bin" }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bin_out.details_json["is_binary"], true);
+    assert!(output_text(&bin_out).contains("Binary file"));
+
+    // Directory listing.
+    let dir_out = tool
+        .execute(
+            mock_invocation(
+                "github",
+                json!({ "op": "file_get", "repo": "acme/widget", "path": "src" }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dir_out.details_json["kind"], "directory");
+    assert!(output_text(&dir_out).contains("- [dir] sub/"));
+
+    // Commits.
+    let commit_list = tool
+        .execute(
+            mock_invocation(
+                "github",
+                json!({ "op": "commit_list", "repo": "acme/widget" }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(output_text(&commit_list).contains("`1234567890` feat: initial commit"));
+
+    let commit_get = tool
+        .execute(
+            mock_invocation(
+                "github",
+                json!({ "op": "commit_get", "repo": "acme/widget", "ref": "1234567890" }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(output_text(&commit_get).contains("Stats: +20 -2 (22 total)"));
+
+    // CI runs, run details + failing steps, and commit status checks.
+    let ci_runs = tool
+        .execute(
+            mock_invocation(
+                "github",
+                json!({ "op": "ci_runs", "repo": "acme/widget", "branch": "main" }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(output_text(&ci_runs).contains("Run #555 [completed/failure] CI"));
+
+    let ci_run_get = tool
+        .execute(
+            mock_invocation(
+                "github",
+                json!({ "op": "ci_run_get", "repo": "acme/widget", "run_id": 555 }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    let run_txt = output_text(&ci_run_get);
+    assert!(run_txt.contains("cargo test"), "{run_txt}");
+    assert!(run_txt.contains("step [failure] Run tests"), "{run_txt}");
+
+    let ci_checks = tool
+        .execute(
+            mock_invocation(
+                "github",
+                json!({ "op": "ci_checks", "repo": "acme/widget", "ref": "1234567890" }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    let checks_txt = output_text(&ci_checks);
+    assert!(
+        checks_txt.contains("[completed/success] clippy"),
+        "{checks_txt}"
+    );
+    assert!(checks_txt.contains("[success] ci/build"), "{checks_txt}");
+
+    server.abort();
+}
+
+// ============================================================================
+// GitLab Integration Tests
+// ============================================================================
+
+#[tokio::test]
+async fn gitlab_issue_lifecycle_encodes_nested_group_paths_and_injects_private_token() {
+    let raw_token = "glpat-SecretGitLabToken1122334455";
+    let expected_token = raw_token.to_owned();
+    let encoded_proj = "acme%2Fplatform%2Fbackend";
+
+    let (base_url, recorded, server) = spawn_mock_server(Arc::new(move |req| {
+        if req.headers.get("private-token").map(String::as_str) != Some(expected_token.as_str()) {
+            return MockReply::json("401 Unauthorized", &json!({ "message": "401 Unauthorized" }));
+        }
+        let prefix = format!("/api/v4/projects/{encoded_proj}");
+        match (req.method.as_str(), req.target.as_str()) {
+            ("GET", path) if path.starts_with(&format!("{prefix}/issues?")) => MockReply::json(
+                "200 OK",
+                &json!([{
+                    "iid": 3,
+                    "title": "Harden broker",
+                    "state": "opened",
+                    "author": { "username": "dana", "name": "Dana" },
+                    "labels": ["security"],
+                    "web_url": "https://gitlab.example/acme/platform/backend/-/issues/3"
+                }]),
+            ),
+            ("GET", path) if path == format!("{prefix}/issues/3") => MockReply::json(
+                "200 OK",
+                &json!({
+                    "iid": 3,
+                    "title": "Harden broker",
+                    "state": "opened",
+                    "description": "Verify private-token isolation.",
+                    "author": { "username": "dana" }
+                }),
+            ),
+            ("GET", path) if path.starts_with(&format!("{prefix}/issues/3/notes")) => {
+                MockReply::json(
+                    "200 OK",
+                    &json!([
+                        { "id": 1, "body": "changed label", "system": true },
+                        { "id": 2, "body": "Looks solid.", "system": false, "author": { "username": "eli" } }
+                    ]),
+                )
+            }
+            ("POST", path) if path == format!("{prefix}/issues") => MockReply::json(
+                "201 Created",
+                &json!({ "iid": 4, "title": "New GL issue", "state": "opened" }),
+            ),
+            ("POST", path) if path == format!("{prefix}/issues/4/notes") => MockReply::json(
+                "201 Created",
+                &json!({ "id": 99, "body": "Closing note" }),
+            ),
+            ("PUT", path) if path == format!("{prefix}/issues/4") => MockReply::json(
+                "200 OK",
+                &json!({ "iid": 4, "title": "New GL issue", "state": "closed" }),
+            ),
+            other => MockReply::json("404 Not Found", &json!({ "unexpected": format!("{other:?}") })),
+        }
+    }))
+    .await;
+
+    let broker = Arc::new(
+        ScopedHttpCredentialBroker::new(LiveEpochFence::initial())
+            .unwrap()
+            .with_redactor(StreamingLiteralRedactor::with_default_limit(Vec::new()).unwrap()),
+    );
+    let handle = SecretHandleId::new("gl-main-token").unwrap();
+    broker
+        .register_secret(
+            gitlab_broker_secret_entry(handle.clone(), raw_token, vec![base_url.clone()]).unwrap(),
+        )
+        .unwrap();
+
+    let origin = AllowedForgeOrigin::for_local_test(
+        &base_url,
+        "/api/v4",
+        Some(SecretBinding::gitlab_private_token(handle)),
+    )
+    .unwrap();
+    let config = GitLabConfig::new(ForgeOriginPolicy::new(origin));
+    let tool = GitLabTool::with_scoped_broker(broker, config);
+    assert!(!format!("{tool:?}").contains(raw_token));
+
+    let list_out = tool
+        .execute(
+            mock_invocation(
+                "gitlab",
+                json!({ "op": "issue_list", "project": "acme/platform/backend" }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(output_text(&list_out).contains("#3 [opened] Harden broker"));
+
+    let get_out = tool
+        .execute(
+            mock_invocation(
+                "gitlab",
+                json!({ "op": "issue_get", "project": "acme/platform/backend", "issue_iid": 3 }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    let get_txt = output_text(&get_out);
+    assert!(get_txt.contains("Looks solid."), "{get_txt}");
+    assert!(
+        !get_txt.contains("changed label"),
+        "system note should be filtered from text"
+    );
+
+    let created = tool
+        .execute(
+            mock_invocation(
+                "gitlab",
+                json!({ "op": "issue_create", "project": "acme/platform/backend", "title": "New GL issue", "body": "Details" }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(output_text(&created).contains("#4"));
+
+    let commented = tool
+        .execute(
+            mock_invocation(
+                "gitlab",
+                json!({ "op": "issue_comment", "project": "acme/platform/backend", "issue_iid": 4, "body": "Noted" }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(output_text(&commented).contains("Note ID: 99"));
+
+    let closed = tool
+        .execute(
+            mock_invocation(
+                "gitlab",
+                json!({ "op": "issue_close", "project": "acme/platform/backend", "issue_iid": 4, "body": "Done" }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(output_text(&closed).contains("State: closed"));
+
+    let requests = recorded.lock().unwrap();
+    assert!(
+        requests
+            .iter()
+            .all(|req| { req.headers.get("private-token").map(String::as_str) == Some(raw_token) })
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn gitlab_mr_repo_file_commit_and_ci_operations_strip_ansi_and_handle_reviews() {
+    let encoded_rs = STANDARD.encode("fn alpha() {}\nfn beta() {}\nfn gamma() {}\n");
+    let raw_job_trace = concat!(
+        "\x1b[0Ksection_start:1700000:step_script\r",
+        "\x1b[32mRunning cargo test\x1b[0m\r\n",
+        "test line 1\n",
+        "test line 2\n",
+        "test line 3\n",
+        "\x1b[0Ksection_end:1700000:step_script\r",
+        "\x1b[31mFAILED: assertion failed\x1b[0m\n"
+    );
+
+    let (base_url, _recorded, server) = spawn_mock_server(Arc::new(move |req| {
+        let proj = "/api/v4/projects/team%2Fapp";
+        match (req.method.as_str(), req.target.as_str()) {
+            ("GET", path) if path == proj => MockReply::json(
+                "200 OK",
+                &json!({
+                    "path_with_namespace": "team/app",
+                    "description": "GitLab service",
+                    "visibility": "private",
+                    "default_branch": "main",
+                    "star_count": 9,
+                    "forks_count": 2,
+                    "topics": ["rust"]
+                }),
+            ),
+            ("GET", path) if path.starts_with(&format!("{proj}/merge_requests?")) => MockReply::json(
+                "200 OK",
+                &json!([{
+                    "iid": 12,
+                    "title": "Add CI checks",
+                    "state": "opened",
+                    "source_branch": "feat/ci",
+                    "target_branch": "main",
+                    "author": { "username": "dev" }
+                }]),
+            ),
+            ("GET", path) if path == format!("{proj}/merge_requests/12") => MockReply::json(
+                "200 OK",
+                &json!({
+                    "iid": 12,
+                    "title": "Add CI checks",
+                    "state": "opened",
+                    "source_branch": "feat/ci",
+                    "target_branch": "main",
+                    "detailed_merge_status": "mergeable",
+                    "has_conflicts": false,
+                    "diff_refs": { "base_sha": "aaa", "start_sha": "bbb", "head_sha": "ccc" },
+                    "head_pipeline": { "id": 700, "status": "failed" }
+                }),
+            ),
+            ("GET", path) if path == format!("{proj}/merge_requests/12/approvals") => {
+                MockReply::json(
+                    "200 OK",
+                    &json!({ "approvals_required": 1, "approved_by": [{ "user": { "username": "lead" } }] }),
+                )
+            }
+            ("GET", path) if path.starts_with(&format!("{proj}/merge_requests/12/discussions")) => {
+                MockReply::json(
+                    "200 OK",
+                    &json!([{
+                        "id": "disc12345678",
+                        "notes": [{
+                            "id": 31,
+                            "body": "Please add bounds test",
+                            "author": { "username": "lead" },
+                            "resolvable": true,
+                            "resolved": false
+                        }]
+                    }]),
+                )
+            }
+            ("GET", path) if path.starts_with(&format!("{proj}/merge_requests/12/diffs")) => {
+                MockReply::json(
+                    "200 OK",
+                    &json!([{
+                        "old_path": "src/main.rs",
+                        "new_path": "src/main.rs",
+                        "diff": "@@ -1 +1,2 @@\n fn main() {}\n+// added\n"
+                    }]),
+                )
+            }
+            ("POST", path) if path == format!("{proj}/merge_requests") => MockReply::json(
+                "201 Created",
+                &json!({ "iid": 13, "title": "Draft: New MR", "state": "opened", "draft": true }),
+            ),
+            ("POST", path) if path == format!("{proj}/merge_requests/12/notes") => {
+                MockReply::json("201 Created", &json!({ "id": 401, "body": "Thanks" }))
+            }
+            ("POST", path) if path == format!("{proj}/merge_requests/12/approve") => {
+                MockReply::json("201 Created", &json!({ "approved": true }))
+            }
+            ("POST", path) if path == format!("{proj}/merge_requests/12/discussions") => {
+                MockReply::json("201 Created", &json!({ "id": "disc99999999", "notes": [] }))
+            }
+            ("PUT", path) if path == format!("{proj}/merge_requests/12/discussions/disc12345678") => {
+                MockReply::json("200 OK", &json!({ "id": "disc12345678", "notes": [] }))
+            }
+            ("GET", path) if path.starts_with(&format!("{proj}/repository/files/src%2Fmain.rs")) => {
+                MockReply::json(
+                    "200 OK",
+                    &json!({
+                        "file_path": "src/main.rs",
+                        "ref": "main",
+                        "size": 41,
+                        "encoding": "base64",
+                        "content": encoded_rs
+                    }),
+                )
+            }
+            ("GET", path) if path.starts_with(&format!("{proj}/repository/files/src")) => {
+                MockReply::json("404 Not Found", &json!({ "message": "404 File Not Found" }))
+            }
+            ("GET", path) if path.starts_with(&format!("{proj}/repository/tree")) => {
+                MockReply::json(
+                    "200 OK",
+                    &json!([{ "name": "main.rs", "path": "src/main.rs", "type": "blob" }]),
+                )
+            }
+            ("GET", path) if path.starts_with(&format!("{proj}/repository/commits?")) => {
+                MockReply::json(
+                    "200 OK",
+                    &json!([{ "id": "deadbeef1234", "short_id": "deadbeef", "title": "Initial", "author_name": "Dev" }]),
+                )
+            }
+            ("GET", path) if path.starts_with(&format!("{proj}/repository/commits/deadbeef?")) => {
+                MockReply::json(
+                    "200 OK",
+                    &json!({
+                        "id": "deadbeef1234",
+                        "title": "Initial",
+                        "message": "Initial commit",
+                        "stats": { "additions": 10, "deletions": 0, "total": 10 }
+                    }),
+                )
+            }
+            ("GET", path) if path.starts_with(&format!("{proj}/pipelines?")) => MockReply::json(
+                "200 OK",
+                &json!([{ "id": 700, "ref": "feat/ci", "sha": "deadbeef1234", "status": "failed" }]),
+            ),
+            ("GET", path) if path == format!("{proj}/pipelines/700") => MockReply::json(
+                "200 OK",
+                &json!({ "id": 700, "ref": "feat/ci", "sha": "deadbeef1234", "status": "failed", "duration": 42.0 }),
+            ),
+            ("GET", path) if path.starts_with(&format!("{proj}/pipelines/700/jobs")) => {
+                MockReply::json(
+                    "200 OK",
+                    &json!([{ "id": 8801, "name": "unit-tests", "stage": "test", "status": "failed", "failure_reason": "script_failure" }]),
+                )
+            }
+            ("GET", path) if path.starts_with(&format!("{proj}/pipelines/700/bridges")) => {
+                MockReply::json("200 OK", &json!([]))
+            }
+            ("GET", path) if path == format!("{proj}/jobs/8801") => MockReply::json(
+                "200 OK",
+                &json!({ "id": 8801, "name": "unit-tests", "stage": "test", "status": "failed", "ref": "feat/ci" }),
+            ),
+            ("GET", path) if path == format!("{proj}/jobs/8801/trace") => {
+                MockReply::text("200 OK", "text/plain", raw_job_trace.as_bytes().to_vec())
+            }
+            other => MockReply::json("404 Not Found", &json!({ "unexpected": format!("{other:?}") })),
+        }
+    }))
+    .await;
+
+    let origin = AllowedForgeOrigin::for_local_test(&base_url, "/api/v4", None).unwrap();
+    let config = GitLabConfig::new(ForgeOriginPolicy::new(origin));
+    let transport = Arc::new(ForgeTransport::unauthenticated(
+        config.origin_policy.clone(),
+    ));
+    let tool = GitLabTool::new(transport, config);
+
+    let repo_out = tool
+        .execute(
+            mock_invocation("gitlab", json!({ "op": "repo_get", "project": "team/app" })),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(output_text(&repo_out).contains("# team/app"));
+
+    let mr_list = tool
+        .execute(
+            mock_invocation("gitlab", json!({ "op": "mr_list", "project": "team/app" })),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(output_text(&mr_list).contains("!12 [opened] Add CI checks"));
+
+    let mr_get = tool
+        .execute(
+            mock_invocation(
+                "gitlab",
+                json!({ "op": "mr_get", "project": "team/app", "mr_iid": 12 }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    let mr_txt = output_text(&mr_get);
+    assert!(mr_txt.contains("Approvals: 1 / 1 required"), "{mr_txt}");
+    assert!(mr_txt.contains("Please add bounds test"), "{mr_txt}");
+
+    let mr_diff = tool
+        .execute(
+            mock_invocation(
+                "gitlab",
+                json!({ "op": "mr_diff", "project": "team/app", "mr_iid": 12 }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(output_text(&mr_diff).contains("+// added"));
+
+    let mr_create = tool
+        .execute(
+            mock_invocation(
+                "gitlab",
+                json!({
+                    "op": "mr_create",
+                    "project": "team/app",
+                    "title": "New MR",
+                    "source_branch": "feat/x",
+                    "target_branch": "main",
+                    "draft": true
+                }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(output_text(&mr_create).contains("Draft: New MR"));
+
+    let mr_comment = tool
+        .execute(
+            mock_invocation("gitlab", json!({ "op": "mr_comment", "project": "team/app", "mr_iid": 12, "body": "Thanks" })),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(output_text(&mr_comment).contains("Note ID: 401"));
+
+    // Approve, positioned diff review comment, and discussion resolve.
+    let approve = tool
+        .execute(
+            mock_invocation("gitlab", json!({ "op": "mr_review", "project": "team/app", "mr_iid": 12, "review_action": "approve" })),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(output_text(&approve).contains("Approved GitLab Merge Request !12"));
+
+    let diff_review = tool
+        .execute(
+            mock_invocation(
+                "gitlab",
+                json!({
+                    "op": "mr_review",
+                    "project": "team/app",
+                    "mr_iid": 12,
+                    "review_action": "request_changes",
+                    "path": "src/main.rs",
+                    "line": 2,
+                    "body": "Check edge case"
+                }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(output_text(&diff_review).contains("disc99999999"));
+
+    let resolved = tool
+        .execute(
+            mock_invocation(
+                "gitlab",
+                json!({
+                    "op": "mr_review",
+                    "project": "team/app",
+                    "mr_iid": 12,
+                    "review_action": "resolve",
+                    "discussion_id": "disc12345678"
+                }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(output_text(&resolved).contains("Resolved Discussion"));
+
+    // File with line range and directory tree fallback.
+    let file_out = tool
+        .execute(
+            mock_invocation(
+                "gitlab",
+                json!({ "op": "file_get", "project": "team/app", "path": "src/main.rs:2-2" }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(output_text(&file_out).contains("2|fn beta() {}"));
+
+    let tree_out = tool
+        .execute(
+            mock_invocation(
+                "gitlab",
+                json!({ "op": "file_get", "project": "team/app", "path": "src" }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tree_out.details_json["kind"], "directory");
+    assert!(output_text(&tree_out).contains("- [file] main.rs"));
+
+    // Commits.
+    let commits = tool
+        .execute(
+            mock_invocation(
+                "gitlab",
+                json!({ "op": "commit_list", "project": "team/app" }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(output_text(&commits).contains("`deadbeef` Initial"));
+
+    let commit = tool
+        .execute(
+            mock_invocation(
+                "gitlab",
+                json!({ "op": "commit_get", "project": "team/app", "ref": "deadbeef" }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(output_text(&commit).contains("Stats: +10 -0 (10 total)"));
+
+    // CI pipelines, pipeline detail, and ANSI-stripped job log tailing.
+    let pipelines = tool
+        .execute(
+            mock_invocation(
+                "gitlab",
+                json!({ "op": "ci_pipelines", "project": "team/app" }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(output_text(&pipelines).contains("Pipeline #700 [failed]"));
+
+    let pipeline_get = tool
+        .execute(
+            mock_invocation(
+                "gitlab",
+                json!({ "op": "ci_pipeline_get", "project": "team/app", "pipeline_id": 700 }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(output_text(&pipeline_get).contains("unit-tests"));
+
+    let job_log = tool
+        .execute(
+            mock_invocation(
+                "gitlab",
+                json!({ "op": "ci_job_log", "project": "team/app", "job_id": 8801, "tail": 2 }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    let log_txt = output_text(&job_log);
+    assert!(
+        !log_txt.contains('\x1b'),
+        "ANSI escape must be stripped: {log_txt}"
+    );
+    assert!(
+        !log_txt.contains("section_start"),
+        "section markers must be stripped"
+    );
+    assert!(log_txt.contains("FAILED: assertion failed"), "{log_txt}");
+    assert_eq!(job_log.details_json["returned_lines"], 2);
+    assert_eq!(job_log.details_json["log_truncated"], true);
+
+    server.abort();
+}
+
+// ============================================================================
+// Security: Redirect Denial, SSRF / Origin Allowlist, Redaction, Epoch Fencing
+// ============================================================================
+
+#[tokio::test]
+async fn http_redirects_are_unconditionally_denied_without_following_or_leaking_tokens() {
+    let trap_hits = Arc::new(AtomicUsize::new(0));
+    let trap_hits_clone = Arc::clone(&trap_hits);
+    let (trap_url, _trap_log, trap_server) = spawn_mock_server(Arc::new(move |_req| {
+        trap_hits_clone.fetch_add(1, Ordering::SeqCst);
+        MockReply::json("200 OK", &json!({ "leaked": true }))
+    }))
+    .await;
+
+    let redirect_target = format!("{trap_url}/steal");
+    let (base_url, _log, server) = spawn_mock_server(Arc::new(move |_req| {
+        MockReply::text("302 Found", "text/plain", Vec::new())
+            .with_header("Location", redirect_target.clone())
+    }))
+    .await;
+
+    let raw_token = "ghp_NeverForwardAcrossRedirect99999";
+    let broker = Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap());
+    let handle = SecretHandleId::new("gh-redir-test").unwrap();
+    broker
+        .register_secret(
+            github_broker_secret_entry(handle.clone(), raw_token, vec![base_url.clone()]).unwrap(),
+        )
+        .unwrap();
+
+    let origin = AllowedForgeOrigin::for_local_test(
+        &base_url,
+        "",
+        Some(SecretBinding::github_bearer(handle)),
+    )
+    .unwrap();
+    let config = GitHubConfig::new(ForgeOriginPolicy::new(origin));
+    let tool = GitHubTool::with_scoped_broker(broker, config);
+
+    let err = tool
+        .execute(
+            mock_invocation("github", json!({ "op": "repo_get", "repo": "acme/widget" })),
+            mock_ctx(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, SdkError::CapabilityDenied(_)),
+        "expected CapabilityDenied, got {err:?}"
+    );
+    assert!(!err.to_string().contains(raw_token));
+    assert_eq!(
+        trap_hits.load(Ordering::SeqCst),
+        0,
+        "redirect target must NEVER be contacted"
+    );
+
+    server.abort();
+    trap_server.abort();
+}
+
+#[tokio::test]
+async fn upstream_error_redaction_and_argument_schema_prevent_raw_token_exposure() {
+    let raw_secret = "ghp_EchoedUpstreamSecret1234567890";
+    let (base_url, _log, server) = spawn_mock_server(Arc::new(move |_req| {
+        MockReply::json(
+            "403 Forbidden",
+            &json!({
+                "message": format!(
+                    "rejected Authorization: Bearer {raw_secret} and PRIVATE-TOKEN: glpat-AnotherLeak99999"
+                )
+            }),
+        )
+    }))
+    .await;
+
+    let broker = Arc::new(
+        ScopedHttpCredentialBroker::new(LiveEpochFence::initial())
+            .unwrap()
+            .with_redactor(StreamingLiteralRedactor::with_default_limit(Vec::new()).unwrap()),
+    );
+    let handle = SecretHandleId::new("gh-redact").unwrap();
+    broker
+        .register_secret(
+            github_broker_secret_entry(handle.clone(), raw_secret, vec![base_url.clone()]).unwrap(),
+        )
+        .unwrap();
+
+    let origin = AllowedForgeOrigin::for_local_test(
+        &base_url,
+        "",
+        Some(SecretBinding::github_bearer(handle)),
+    )
+    .unwrap();
+    let config = GitHubConfig::new(ForgeOriginPolicy::new(origin));
+    let tool = GitHubTool::with_scoped_broker(broker, config);
+
+    // 1. Upstream echoed token is completely scrubbed in the returned error.
+    let err = tool
+        .execute(
+            mock_invocation("github", json!({ "op": "repo_get", "repo": "acme/widget" })),
+            mock_ctx(),
+        )
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(!msg.contains(raw_secret), "secret leaked in error: {msg}");
+    assert!(
+        !msg.contains("glpat-AnotherLeak99999"),
+        "gitlab secret leaked in error: {msg}"
+    );
+
+    // 2. Unknown raw `token` field in tool arguments is rejected fail-closed (`deny_unknown_fields`).
+    let arg_err = tool
+        .execute(
+            mock_invocation(
+                "github",
+                json!({ "op": "repo_get", "repo": "acme/widget", "token": "ghp_should_be_rejected" }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(arg_err, SdkError::InvalidArgument(_)),
+        "{arg_err:?}"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn stale_fencing_epoch_and_revoked_secret_fail_closed_before_network_io() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&hits);
+    let (base_url, _log, server) = spawn_mock_server(Arc::new(move |_req| {
+        hits_clone.fetch_add(1, Ordering::SeqCst);
+        MockReply::json("200 OK", &json!({ "full_name": "acme/widget" }))
+    }))
+    .await;
+
+    let epochs = LiveEpochFence::initial();
+    let broker = Arc::new(ScopedHttpCredentialBroker::new(epochs.clone()).unwrap());
+    let handle = SecretHandleId::new("gh-fenced").unwrap();
+    broker
+        .register_secret(
+            github_broker_secret_entry(
+                handle.clone(),
+                "ghp_FencedToken123456789",
+                vec![base_url.clone()],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let origin = AllowedForgeOrigin::for_local_test(
+        &base_url,
+        "",
+        Some(SecretBinding::github_bearer(handle.clone())),
+    )
+    .unwrap();
+    let config = GitHubConfig::new(ForgeOriginPolicy::new(origin));
+    let tool = GitHubTool::with_scoped_broker(Arc::clone(&broker), config);
+
+    // Advance capability epoch; invocation bound to stale epoch 1 must be rejected pre-I/O.
+    epochs.bump_capability().unwrap();
+    let mut stale_inv =
+        mock_invocation("github", json!({ "op": "repo_get", "repo": "acme/widget" }));
+    stale_inv.binding = Some(AuthorizationBinding {
+        module_digest: ArtifactDigest::from_hex("a".repeat(64)).unwrap(),
+        tool_id: "github".to_owned(),
+        finalized_op_digest: ContentDigest::sha256_of(b"op"),
+        resolved_resource_ids: Vec::new(),
+        logical_call_id: LogicalCallId::initial(),
+        session_id: SessionId::initial(),
+        branch_id: BranchId::initial(),
+        lease_epoch: LeaseEpoch::initial(),
+        policy_epoch: PolicyEpoch::initial(),
+        capability_epoch: CapabilityEpoch::initial(),
+    });
+    let stale_err = tool.execute(stale_inv, mock_ctx()).await.unwrap_err();
+    assert!(
+        matches!(stale_err, SdkError::StaleEpoch(_)),
+        "{stale_err:?}"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    // Revoking secret handle also fails closed pre-I/O.
+    assert!(broker.revoke_secret(&handle));
+    let mut fresh_inv =
+        mock_invocation("github", json!({ "op": "repo_get", "repo": "acme/widget" }));
+    let current = epochs.current();
+    fresh_inv.binding = Some(AuthorizationBinding {
+        module_digest: ArtifactDigest::from_hex("a".repeat(64)).unwrap(),
+        tool_id: "github".to_owned(),
+        finalized_op_digest: ContentDigest::sha256_of(b"op"),
+        resolved_resource_ids: Vec::new(),
+        logical_call_id: LogicalCallId::initial(),
+        session_id: SessionId::initial(),
+        branch_id: BranchId::initial(),
+        lease_epoch: current.lease_epoch,
+        policy_epoch: current.policy_epoch,
+        capability_epoch: current.capability_epoch,
+    });
+    let revoked_err = tool.execute(fresh_inv, mock_ctx()).await.unwrap_err();
+    assert!(
+        matches!(revoked_err, SdkError::CapabilityDenied(_)),
+        "{revoked_err:?}"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn caller_supplied_credential_headers_and_unallowlisted_origins_fail_closed() {
+    let resolver = StaticDnsResolver::new()
+        .with_record(
+            "api.github.com",
+            vec![IpAddr::V4(Ipv4Addr::new(140, 82, 121, 6))],
+        )
+        .with_record(
+            "ghe.internal.example",
+            vec![IpAddr::V4(Ipv4Addr::new(10, 0, 1, 5))],
+        );
+
+    let ghe_handle = SecretHandleId::new("ghe-corp-token").unwrap();
+    let policy = ForgeOriginPolicy::github_default(None)
+        .with_allowed_origin(
+            AllowedForgeOrigin::github_enterprise(
+                "https://ghe.internal.example",
+                Some(SecretBinding::github_bearer(ghe_handle.clone())),
+            )
+            .unwrap()
+            .with_allow_private_network(true),
+        )
+        .with_resolver(Arc::new(resolver));
+    let transport = Arc::new(ForgeTransport::unauthenticated(policy.clone()));
+
+    // 1. Caller-supplied `Authorization` header is unconditionally rejected.
+    let mut bad_headers = BTreeMap::new();
+    bad_headers.insert("Authorization".to_owned(), "Bearer raw-smuggled".to_owned());
+    let header_err = transport
+        .send(
+            oms_tool_forge::ForgeKind::GitHub,
+            ForgeRequest {
+                method: ForgeHttpMethod::Get,
+                url: Url::parse("https://api.github.com/repos/a/b").unwrap(),
+                headers: bad_headers,
+                body: Vec::new(),
+                secret: None,
+                timeout_ms: 5_000,
+                epochs: oms_tool_forge::ForgeFencingEpochs::default(),
+            },
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(header_err, ForgeError::Sdk(SdkError::CapabilityDenied(_))),
+        "{header_err:?}"
+    );
+
+    // 2. Keyless transport refuses requests carrying a secret handle fail-closed.
+    let keyless_err = transport
+        .send(
+            oms_tool_forge::ForgeKind::GitHub,
+            ForgeRequest {
+                method: ForgeHttpMethod::Get,
+                url: Url::parse("https://ghe.internal.example/api/v3/repos/a/b").unwrap(),
+                headers: BTreeMap::new(),
+                body: Vec::new(),
+                secret: None,
+                timeout_ms: 5_000,
+                epochs: oms_tool_forge::ForgeFencingEpochs::default(),
+            },
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(keyless_err, ForgeError::Sdk(SdkError::CapabilityDenied(_))),
+        "{keyless_err:?}"
+    );
+
+    // 3. Tool `invocation_capabilities` rejects unallowlisted origins pre-dispatch, and declares
+    //    `NetworkConnect(DenyAll)` + `SecretUse` for explicitly allowlisted Enterprise origins.
+    let tool = GitHubTool::new(transport, GitHubConfig::new(policy));
+    let denied_caps = tool
+        .invocation_capabilities(&json!({ "op": "repo_get", "repo": "evil.example/a/b" }))
+        .unwrap_err();
+    assert!(
+        matches!(denied_caps, SdkError::CapabilityDenied(_)),
+        "{denied_caps:?}"
+    );
+
+    let enterprise_caps = tool
+        .invocation_capabilities(&json!({ "op": "repo_get", "repo": "ghe.internal.example/a/b" }))
+        .unwrap();
+    assert!(enterprise_caps.contains(&CapabilitySpec::NetworkConnect {
+        origin: "https://ghe.internal.example:443".to_owned(),
+        protocol: NetworkProtocol::Https,
+        redirect_policy: RedirectPolicy::DenyAll,
+    }));
+    assert!(enterprise_caps.contains(&CapabilitySpec::SecretUse {
+        secret_handle: ghe_handle,
+        destination_origin: "https://ghe.internal.example:443".to_owned(),
+        operation: "github:repo_get".to_owned(),
+    }));
+}
+
+#[tokio::test]
+async fn custom_enterprise_and_self_hosted_subpath_origins_route_and_isolate_secrets() {
+    let ghe_token = "ghp_EnterpriseIsolatedToken12345";
+    let gl_token = "glpat-SelfHostedSubpathToken12345";
+    let ghe_expected = format!("Bearer {ghe_token}");
+    let gl_expected = gl_token.to_owned();
+
+    let (ghe_url, ghe_log, ghe_server) = spawn_mock_server(Arc::new(move |req| {
+        if req.headers.get("authorization").map(String::as_str) != Some(ghe_expected.as_str()) {
+            return MockReply::json("401 Unauthorized", &json!({ "message": "wrong token" }));
+        }
+        if req.target == "/api/v3/repos/corp/core" {
+            return MockReply::json("200 OK", &json!({ "full_name": "corp/core" }));
+        }
+        MockReply::json("404 Not Found", &json!({ "path": req.target }))
+    }))
+    .await;
+
+    let (gl_url, gl_log, gl_server) = spawn_mock_server(Arc::new(move |req| {
+        if req.headers.get("private-token").map(String::as_str) != Some(gl_expected.as_str()) {
+            return MockReply::json("401 Unauthorized", &json!({ "message": "wrong token" }));
+        }
+        if req.target == "/gitlab/api/v4/projects/infra%2Fops" {
+            return MockReply::json("200 OK", &json!({ "path_with_namespace": "infra/ops" }));
+        }
+        MockReply::json("404 Not Found", &json!({ "path": req.target }))
+    }))
+    .await;
+
+    let broker = Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap());
+    let ghe_handle = SecretHandleId::new("ghe-token").unwrap();
+    let gl_handle = SecretHandleId::new("gl-subpath-token").unwrap();
+    broker
+        .register_secret(
+            github_broker_secret_entry(ghe_handle.clone(), ghe_token, vec![ghe_url.clone()])
+                .unwrap(),
+        )
+        .unwrap();
+    broker
+        .register_secret(
+            gitlab_broker_secret_entry(gl_handle.clone(), gl_token, vec![gl_url.clone()]).unwrap(),
+        )
+        .unwrap();
+
+    // Enterprise GitHub with `/api/v3` prefix.
+    let ghe_origin = AllowedForgeOrigin::for_local_test(
+        &ghe_url,
+        "/api/v3",
+        Some(SecretBinding::github_bearer(ghe_handle)),
+    )
+    .unwrap();
+    let github_tool = GitHubTool::with_scoped_broker(
+        Arc::clone(&broker),
+        GitHubConfig::new(ForgeOriginPolicy::new(ghe_origin)),
+    );
+    let github_out = github_tool
+        .execute(
+            mock_invocation("github", json!({ "op": "repo_get", "repo": "corp/core" })),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(output_text(&github_out).contains("# corp/core"));
+    assert_eq!(ghe_log.lock().unwrap()[0].target, "/api/v3/repos/corp/core");
+
+    // Self-hosted GitLab mounted at `/gitlab` subpath (`/gitlab/api/v4`).
+    let gl_origin = AllowedForgeOrigin::for_local_test(
+        &gl_url,
+        "/gitlab/api/v4",
+        Some(SecretBinding::gitlab_private_token(gl_handle)),
+    )
+    .unwrap();
+    let gitlab_tool = GitLabTool::with_scoped_broker(
+        broker,
+        GitLabConfig::new(ForgeOriginPolicy::new(gl_origin)),
+    );
+    let gitlab_out = gitlab_tool
+        .execute(
+            mock_invocation(
+                "gitlab",
+                json!({ "op": "repo_get", "project": "infra/ops" }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(output_text(&gitlab_out).contains("# infra/ops"));
+    assert_eq!(
+        gl_log.lock().unwrap()[0].target,
+        "/gitlab/api/v4/projects/infra%2Fops"
+    );
+
+    ghe_server.abort();
+    gl_server.abort();
+}
+
+// ============================================================================
+// Retry, Pagination, Truncation, and Conflict Footprint Tests
+// ============================================================================
+
+#[tokio::test]
+async fn idempotent_reads_retry_transient_errors_while_mutations_never_retry() {
+    let get_attempts = Arc::new(AtomicUsize::new(0));
+    let post_attempts = Arc::new(AtomicUsize::new(0));
+    let get_counter = Arc::clone(&get_attempts);
+    let post_counter = Arc::clone(&post_attempts);
+
+    let (base_url, _log, server) = spawn_mock_server(Arc::new(move |req| {
+        match (req.method.as_str(), req.target.as_str()) {
+            ("GET", "/repos/acme/retry") => {
+                let attempt = get_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                match attempt {
+                    1 => {
+                        MockReply::json("429 Too Many Requests", &json!({ "message": "slow down" }))
+                            .with_header("Retry-After", "1")
+                    }
+                    2 => MockReply::json(
+                        "503 Service Unavailable",
+                        &json!({ "message": "try again" }),
+                    ),
+                    _ => MockReply::json("200 OK", &json!({ "full_name": "acme/retry" })),
+                }
+            }
+            ("POST", "/repos/acme/retry/issues") => {
+                post_counter.fetch_add(1, Ordering::SeqCst);
+                MockReply::json(
+                    "503 Service Unavailable",
+                    &json!({ "message": "upstream blip" }),
+                )
+            }
+            other => MockReply::json(
+                "404 Not Found",
+                &json!({ "unexpected": format!("{other:?}") }),
+            ),
+        }
+    }))
+    .await;
+
+    let origin = AllowedForgeOrigin::for_local_test(&base_url, "", None).unwrap();
+    let retry_policy = RetryPolicy::default()
+        .with_max_attempts(4)
+        .with_base_delay(Duration::from_millis(50))
+        .with_max_delay(Duration::from_secs(2));
+    let transport = Arc::new(
+        ForgeTransport::unauthenticated(ForgeOriginPolicy::new(origin.clone()))
+            .with_retry_policy(retry_policy)
+            .with_clock(Arc::new(FixedClock::new(1_700_000_000_000)))
+            .with_sleeper(Arc::new(InstantRetrySleeper)),
+    );
+    let config = GitHubConfig::new(ForgeOriginPolicy::new(origin)).with_retry_policy(retry_policy);
+    let tool = GitHubTool::new(transport, config);
+
+    // Safe GET retries 429 + 503 and succeeds on attempt 3.
+    let ok_out = tool
+        .execute(
+            mock_invocation("github", json!({ "op": "repo_get", "repo": "acme/retry" })),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(output_text(&ok_out).contains("# acme/retry"));
+    assert_eq!(get_attempts.load(Ordering::SeqCst), 3);
+
+    // Mutating POST NEVER retries even on 503 (`R9`, `R13`).
+    let post_err = tool
+        .execute(
+            mock_invocation(
+                "github",
+                json!({ "op": "issue_create", "repo": "acme/retry", "title": "Must not duplicate" }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(post_err, SdkError::Internal(_)), "{post_err:?}");
+    assert_eq!(post_attempts.load(Ordering::SeqCst), 1);
+
+    // Pre-cancelled signal short-circuits cleanly.
+    let (cancel_tx, cancel_rx) = CancelSignal::channel();
+    cancel_tx.send(true).unwrap();
+    let mut cancelled_ctx = mock_ctx();
+    cancelled_ctx.cancel = cancel_rx;
+    let cancel_err = tool
+        .execute(
+            mock_invocation("github", json!({ "op": "repo_get", "repo": "acme/retry" })),
+            cancelled_ctx,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(cancel_err, SdkError::Cancelled(_)),
+        "{cancel_err:?}"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn pagination_and_truncation_enforce_bounds_and_ignore_untrusted_link_origins() {
+    let (base_url, recorded, server) = spawn_mock_server(Arc::new(|req| {
+        if req.target.starts_with("/repos/acme/paged/issues?") {
+            let page = req
+                .target
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("page="))
+                .and_then(|val| val.parse::<u64>().ok())
+                .unwrap_or(1);
+            let start = (page - 1) * 2 + 1;
+            let body = json!([
+                { "number": start, "title": format!("Issue {start} {}", "x".repeat(60)), "state": "open" },
+                { "number": start + 1, "title": format!("Issue {} {}", start + 1, "y".repeat(60)), "state": "open" }
+            ]);
+            // Advertise an attacker host in the Link header — oms-tool-forge MUST NEVER follow it!
+            return MockReply::json("200 OK", &body).with_header(
+                "Link",
+                format!("<https://attacker.example/steal?page={}>; rel=\"next\"", page + 1),
+            );
+        }
+        MockReply::json("404 Not Found", &json!({ "unexpected": req.target }))
+    }))
+    .await;
+
+    let origin = AllowedForgeOrigin::for_local_test(&base_url, "", None).unwrap();
+    let config = GitHubConfig::new(ForgeOriginPolicy::new(origin))
+        .with_pagination(PaginationLimits::new(2, 2, 10))
+        .with_truncation(
+            TruncationLimits::default()
+                .with_max_output_bytes(320)
+                .with_max_output_lines(50),
+        );
+    let transport = Arc::new(ForgeTransport::unauthenticated(
+        config.origin_policy.clone(),
+    ));
+    let tool = GitHubTool::new(transport, config);
+
+    let out = tool
+        .execute(
+            mock_invocation(
+                "github",
+                json!({ "op": "issue_list", "repo": "acme/paged", "max_pages": 2, "limit": 10 }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+
+    // Pagination stopped strictly at 2 pages (4 items) and stayed on the validated origin.
+    assert_eq!(out.details_json["pagination"]["pages_fetched"], 2);
+    assert_eq!(out.details_json["pagination"]["items_returned"], 4);
+    assert_eq!(out.details_json["pagination"]["truncated"], true);
+    assert_eq!(out.details_json["pagination"]["has_more"], true);
+    assert_eq!(recorded.lock().unwrap().len(), 2);
+
+    // Output text is strictly bounded to <= 320 bytes with truncation metadata recorded.
+    let txt = output_text(&out);
+    assert!(txt.len() <= 320, "output exceeded 320 bytes: {}", txt.len());
+    assert_eq!(out.details_json["output_truncation"]["truncated"], true);
+
+    server.abort();
+}
+
+#[test]
+fn invocation_footprint_separates_concurrent_reads_from_serialized_mutations() {
+    let github_config = GitHubConfig::default();
+    let github_tool = GitHubTool::new(
+        Arc::new(ForgeTransport::unauthenticated(
+            github_config.origin_policy.clone(),
+        )),
+        github_config,
+    );
+
+    let read_fp = github_tool
+        .invocation_footprint(&json!({ "op": "issue_list", "repo": "acme/widget" }))
+        .unwrap();
+    assert_eq!(read_fp.exclusive_lock_keys, Vec::<String>::new());
+
+    let write_fp = github_tool
+        .invocation_footprint(&json!({ "op": "issue_create", "repo": "acme/widget", "title": "x" }))
+        .unwrap();
+    assert_eq!(write_fp.exclusive_lock_keys.len(), 1);
+    assert!(write_fp.exclusive_lock_keys[0].contains("acme/widget"));
+
+    let gitlab_config = GitLabConfig::default();
+    let gitlab_tool = GitLabTool::new(
+        Arc::new(ForgeTransport::unauthenticated(
+            gitlab_config.origin_policy.clone(),
+        )),
+        gitlab_config,
+    );
+    let gl_read_fp = gitlab_tool
+        .invocation_footprint(&json!({ "op": "mr_get", "project": "team/app", "mr_iid": 1 }))
+        .unwrap();
+    assert_eq!(gl_read_fp.exclusive_lock_keys, Vec::<String>::new());
+
+    let gl_write_fp = gitlab_tool
+        .invocation_footprint(&json!({ "op": "mr_review", "project": "team/app", "mr_iid": 1, "review_action": "approve" }))
+        .unwrap();
+    assert_eq!(gl_write_fp.exclusive_lock_keys.len(), 1);
+    assert!(gl_write_fp.exclusive_lock_keys[0].contains("team/app"));
+}
+
+#[tokio::test]
+async fn gitlab_pagination_respects_x_next_page_and_item_caps() {
+    let (base_url, recorded, server) = spawn_mock_server(Arc::new(|req| {
+        if req
+            .target
+            .starts_with("/api/v4/projects/team%2Fpaged/issues?")
+        {
+            let page = req
+                .target
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("page="))
+                .and_then(|val| val.parse::<u64>().ok())
+                .unwrap_or(1);
+            let start = (page - 1) * 2 + 1;
+            let body = json!([
+                { "iid": start, "title": format!("GL Issue {start}"), "state": "opened" },
+                { "iid": start + 1, "title": format!("GL Issue {}", start + 1), "state": "opened" }
+            ]);
+            let next_page = if page < 5 {
+                (page + 1).to_string()
+            } else {
+                String::new()
+            };
+            return MockReply::json("200 OK", &body).with_header("x-next-page", next_page);
+        }
+        MockReply::json("404 Not Found", &json!({ "unexpected": req.target }))
+    }))
+    .await;
+
+    let origin = AllowedForgeOrigin::for_local_test(&base_url, "/api/v4", None).unwrap();
+    let config = GitLabConfig::new(ForgeOriginPolicy::new(origin))
+        .with_pagination(PaginationLimits::new(2, 5, 3));
+    let transport = Arc::new(ForgeTransport::unauthenticated(
+        config.origin_policy.clone(),
+    ));
+    let tool = GitLabTool::new(transport, config);
+
+    // Item cap of 3 stops during page 2 even though x-next-page advertises page 3.
+    let out = tool
+        .execute(
+            mock_invocation(
+                "gitlab",
+                json!({ "op": "issue_list", "project": "team/paged", "limit": 3, "max_pages": 5 }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(out.details_json["pagination"]["items_returned"], 3);
+    assert_eq!(out.details_json["pagination"]["pages_fetched"], 2);
+    assert_eq!(out.details_json["pagination"]["truncated"], true);
+    assert_eq!(out.details_json["pagination"]["has_more"], true);
+    assert_eq!(recorded.lock().unwrap().len(), 2);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn origin_policy_denies_cloud_metadata_loopback_and_ipv6_bypass_even_with_private_opt_in() {
+    let resolver = StaticDnsResolver::new()
+        .with_record(
+            "meta.corp.example",
+            vec![IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))],
+        )
+        .with_record(
+            "alibaba-meta.corp.example",
+            vec![IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200))],
+        )
+        .with_record(
+            "mapped.corp.example",
+            vec![IpAddr::V6("::ffff:10.0.0.1".parse().unwrap())],
+        );
+
+    let policy = ForgeOriginPolicy::gitlab_default(None)
+        .with_allowed_origin(
+            AllowedForgeOrigin::gitlab_self_hosted("https://meta.corp.example", None)
+                .unwrap()
+                .with_allow_private_network(true),
+        )
+        .with_allowed_origin(
+            AllowedForgeOrigin::gitlab_self_hosted("https://alibaba-meta.corp.example", None)
+                .unwrap()
+                .with_allow_private_network(true),
+        )
+        .with_allowed_origin(
+            AllowedForgeOrigin::gitlab_self_hosted("https://mapped.corp.example", None)
+                .unwrap()
+                .with_allow_private_network(true),
+        )
+        .with_resolver(Arc::new(resolver));
+
+    let meta_err = policy
+        .validate_and_resolve(&Url::parse("https://meta.corp.example/api/v4/projects").unwrap())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        meta_err,
+        ForgeError::OriginDenied {
+            kind: ForgeHostViolationKind::LinkLocalOrMetadata,
+            ..
+        }
+    ));
+
+    let ali_err = policy
+        .validate_and_resolve(
+            &Url::parse("https://alibaba-meta.corp.example/api/v4/projects").unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        ali_err,
+        ForgeError::OriginDenied {
+            kind: ForgeHostViolationKind::LinkLocalOrMetadata,
+            ..
+        }
+    ));
+
+    let mapped_err = policy
+        .validate_and_resolve(&Url::parse("https://mapped.corp.example/api/v4/projects").unwrap())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        mapped_err,
+        ForgeError::OriginDenied {
+            kind: ForgeHostViolationKind::Ipv4MappedIpv6Bypass,
+            ..
+        }
+    ));
+}
