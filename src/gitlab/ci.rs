@@ -12,7 +12,7 @@ use super::{
 use crate::{
     error::ForgeError,
     format::{format_short_sha, push_kv, strip_ansi_and_gitlab_markers, tail_log_lines},
-    types::{HARD_MAX_LOG_TAIL_LINES, TruncationLimits},
+    types::TruncationLimits,
 };
 
 pub(crate) async fn execute_ci_pipelines(
@@ -256,11 +256,10 @@ pub(crate) async fn execute_ci_job_log(
     let job_id = input.job_id.ok_or_else(|| {
         ForgeError::InvalidArgument("`job_id` is required for `ci_job_log`".to_owned())
     })?;
-    let tail_limit = input
-        .tail
-        .map_or(truncation.max_log_tail_lines(), |requested| {
-            requested.clamp(1, HARD_MAX_LOG_TAIL_LINES)
-        });
+    let configured_tail_limit = truncation.max_log_tail_lines();
+    let tail_limit = input.tail.map_or(configured_tail_limit, |requested| {
+        requested.clamp(1, configured_tail_limit)
+    });
 
     let job_path = call.project_api_path(&format!("/jobs/{job_id}"));
     let (job, _) = call.get_json::<GlJobApi>(&job_path, &[]).await?;

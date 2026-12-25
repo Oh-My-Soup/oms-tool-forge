@@ -177,9 +177,10 @@ impl GitLabCallContext<'_> {
             if raw_len == 0 || !server_has_next {
                 break;
             }
-            if page == page_cap {
+            if items.len() >= item_cap || page == page_cap {
                 has_more = true;
                 truncated = true;
+                break;
             }
         }
 

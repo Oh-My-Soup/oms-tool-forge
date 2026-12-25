@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 use self::api::GitLabCallContext;
 use crate::{
-    error::ForgeError,
+    error::{ForgeError, scrub_forge_error_message},
     format::truncate_output_with_limits,
     github::DEFAULT_FORGE_USER_AGENT,
     origin::{AllowedForgeOrigin, ForgeOriginPolicy},
@@ -349,7 +349,9 @@ impl Tool for GitLabTool {
 
     fn invocation_capabilities(&self, arguments: &Value) -> Result<Vec<CapabilitySpec>, SdkError> {
         let input: GitLabInput = serde_json::from_value(arguments.clone()).map_err(|error| {
-            SdkError::InvalidArgument(format!("invalid gitlab arguments: {error}"))
+            SdkError::InvalidArgument(scrub_forge_error_message(&format!(
+                "invalid gitlab arguments: {error}"
+            )))
         })?;
         let project = self.resolve_project(&input).map_err(SdkError::from)?;
         let origin = self
@@ -409,7 +411,9 @@ impl Tool for GitLabTool {
 
         let input: GitLabInput = serde_json::from_value(invocation.arguments_json.clone())
             .map_err(|error| {
-                SdkError::InvalidArgument(format!("invalid gitlab arguments: {error}"))
+                SdkError::InvalidArgument(scrub_forge_error_message(&format!(
+                    "invalid gitlab arguments: {error}"
+                )))
             })?;
         let project = self.resolve_project(&input).map_err(SdkError::from)?;
         let origin = self
@@ -468,11 +472,10 @@ impl Tool for GitLabTool {
         }
         .map_err(SdkError::from)?;
 
-        let effective_max_bytes = input
-            .max_bytes
-            .map_or(self.config.truncation.max_output_bytes(), |requested| {
-                requested.clamp(256, HARD_MAX_OUTPUT_BYTES)
-            });
+        let configured_max_bytes = self.config.truncation.max_output_bytes();
+        let effective_max_bytes = input.max_bytes.map_or(configured_max_bytes, |requested| {
+            requested.clamp(256, configured_max_bytes)
+        });
         let (bounded_text, output_truncation) = truncate_output_with_limits(
             &raw_text,
             effective_max_bytes,

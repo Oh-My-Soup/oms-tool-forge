@@ -7,8 +7,8 @@
 //! - Rejects non-HTTP(S) schemes, plaintext `http://` (unless explicitly enabled for local test
 //!   servers), embedded URL userinfo (`user:pass@host`), path traversal, internal/metadata
 //!   hostnames, loopback, link-local / cloud metadata (`169.254.0.0/16`, `fe80::/10`,
-//!   `100.100.100.200`), multicast, unspecified, reserved ranges, and IPv4-mapped / translated /
-//!   NAT64 / 6to4 / Teredo IPv6 bypasses.
+//!   `100.100.100.200`, `fd00:ec2::254`), multicast, unspecified, non-global/reserved IPv6 and IPv4
+//!   ranges, and IPv4-mapped / translated / NAT64 / 6to4 / Teredo IPv6 bypasses.
 //! - Private RFC 1918 / IPv6 ULA networks are blocked by default and permitted **only** for a
 //!   custom Enterprise/self-hosted origin that explicitly sets `allow_private_network(true)`.
 
@@ -304,8 +304,9 @@ impl AllowedForgeOrigin {
     /// Explicitly opt in to RFC 1918 / IPv6 ULA private addresses for an on-prem Enterprise or
     /// self-hosted forge instance.
     ///
-    /// Cloud metadata (`169.254.0.0/16`, `fe80::/10`, `100.100.100.200`), loopback, unspecified,
-    /// multicast, and IPv4-mapped IPv6 bypasses remain **unconditionally blocked**.
+    /// Cloud metadata (`169.254.0.0/16`, `fe80::/10`, `100.100.100.200`, `fd00:ec2::254`),
+    /// loopback, unspecified, multicast, non-global/reserved ranges, and IPv4-mapped IPv6 bypasses
+    /// remain **unconditionally blocked**.
     pub const fn with_allow_private_network(mut self, allowed: bool) -> Self {
         self.allow_private_network = allowed;
         self
@@ -384,7 +385,7 @@ impl AllowedForgeOrigin {
         query: &[(&str, String)],
     ) -> Result<Url, ForgeError> {
         if !relative_api_path.starts_with('/') {
-            return Err(ForgeError::InvalidArgument(format!(
+            return Err(ForgeError::invalid_argument(format!(
                 "API path `{relative_api_path}` must start with '/'"
             )));
         }
@@ -392,7 +393,7 @@ impl AllowedForgeOrigin {
         let full_path = format!("{}{relative_api_path}", self.api_base_path);
         let raw_url = format!("{}{full_path}", self.canonical_origin);
         let mut parsed = Url::parse(&raw_url).map_err(|error| {
-            ForgeError::InvalidArgument(format!("failed to construct forge API URL: {error}"))
+            ForgeError::invalid_argument(format!("failed to construct forge API URL: {error}"))
         })?;
         if !query.is_empty() {
             let mut pairs = parsed.query_pairs_mut();
@@ -422,10 +423,27 @@ impl AllowedForgeOrigin {
 
     /// Check whether a user-supplied host token (e.g. `github.com`, `api.github.com`,
     /// `ghe.corp.example:8443`) matches this allowlisted origin.
+    ///
+    /// Bare `host` tokens (without an explicit `:port`) match ONLY origins on the scheme's default
+    /// port (`443` for `https`, `80` for `http`), preventing port confusion or collisions.
     pub fn matches_host_token(&self, host_token: &str) -> bool {
         let normalized = host_token.trim().trim_end_matches('.').to_ascii_lowercase();
+        let is_default_port = (self.scheme == "https" && self.port == 443)
+            || (self.scheme == "http" && self.port == 80);
         let host_with_port = format!("{}:{}", self.host, self.port);
-        normalized == self.host || normalized == host_with_port || normalized == self.web_host
+        if normalized == host_with_port || normalized == self.web_host {
+            return true;
+        }
+        if is_default_port {
+            if normalized == self.host {
+                return true;
+            }
+            if !self.web_host.is_empty() && normalized == format!("{}:{}", self.web_host, self.port)
+            {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -471,8 +489,12 @@ impl ForgeOriginPolicy {
 
     /// Add an explicitly allowlisted Enterprise or self-hosted origin.
     ///
-    /// Replaces an existing entry if the canonical origin matches.
+    /// Replaces an existing entry if the canonical origin matches, keeping `default_origin`
+    /// synchronized when the default origin's canonical origin is replaced.
     pub fn with_allowed_origin(mut self, origin: AllowedForgeOrigin) -> Self {
+        if self.default_origin.canonical_origin == origin.canonical_origin {
+            self.default_origin = origin.clone();
+        }
         if let Some(existing) = self
             .allowed_origins
             .iter_mut()
@@ -643,7 +665,7 @@ fn parse_origin_url(raw: &str, allow_http: bool) -> Result<Url, ForgeError> {
         ));
     }
     let parsed = Url::parse(trimmed).map_err(|error| {
-        ForgeError::InvalidArgument(format!("invalid forge base URL `{trimmed}`: {error}"))
+        ForgeError::invalid_argument(format!("invalid forge base URL `{trimmed}`: {error}"))
     })?;
     match parsed.scheme() {
         "https" => {}

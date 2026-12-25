@@ -231,15 +231,31 @@ impl GitHubRepoRef {
 
         let (host, owner, repo) = if trimmed.contains("://") {
             let parsed = Url::parse(trimmed).map_err(|error| {
-                ForgeError::InvalidArgument(format!("invalid GitHub repository URL: {error}"))
+                ForgeError::invalid_argument(format!("invalid GitHub repository URL: {error}"))
             })?;
+            if parsed.scheme() != "https" {
+                return Err(ForgeError::invalid_argument(format!(
+                    "GitHub repository URL scheme `{}` is not allowed; expected `https://`",
+                    parsed.scheme()
+                )));
+            }
             if !parsed.username().is_empty() || parsed.password().is_some() {
-                return Err(ForgeError::InvalidArgument(
-                    "GitHub repository URL must not contain embedded userinfo".to_owned(),
+                return Err(ForgeError::invalid_argument(
+                    "GitHub repository URL must not contain embedded userinfo",
+                ));
+            }
+            if parsed.query().is_some() || parsed.fragment().is_some() {
+                return Err(ForgeError::invalid_argument(
+                    "GitHub repository URL must not contain query parameters or fragments",
+                ));
+            }
+            if parsed.port() == Some(0) {
+                return Err(ForgeError::invalid_argument(
+                    "GitHub repository URL port 0 is invalid",
                 ));
             }
             let host_str = parsed.host_str().ok_or_else(|| {
-                ForgeError::InvalidArgument("GitHub repository URL is missing host".to_owned())
+                ForgeError::invalid_argument("GitHub repository URL is missing host")
             })?;
             let host_with_port = match parsed.port() {
                 Some(port) => format!("{}:{port}", host_str.to_ascii_lowercase()),
@@ -253,7 +269,7 @@ impl GitHubRepoRef {
                 .filter(|seg| !seg.is_empty())
                 .collect();
             let [owner_seg, repo_seg] = segments.as_slice() else {
-                return Err(ForgeError::InvalidArgument(format!(
+                return Err(ForgeError::invalid_argument(format!(
                     "invalid GitHub repository URL `{trimmed}`; expected https://host/owner/repo"
                 )));
             };
@@ -273,7 +289,7 @@ impl GitHubRepoRef {
                     (*repo_seg).to_owned(),
                 ),
                 _ => {
-                    return Err(ForgeError::InvalidArgument(format!(
+                    return Err(ForgeError::invalid_argument(format!(
                         "invalid GitHub repository `{trimmed}`; expected `owner/repo` or `host/owner/repo`"
                     )));
                 }
@@ -350,11 +366,11 @@ impl GitLabProjectRef {
 
         if trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
             let numeric = trimmed.parse::<u64>().map_err(|_| {
-                ForgeError::InvalidArgument(format!("invalid GitLab project ID `{trimmed}`"))
+                ForgeError::invalid_argument(format!("invalid GitLab project ID `{trimmed}`"))
             })?;
             if numeric == 0 {
-                return Err(ForgeError::InvalidArgument(
-                    "GitLab numeric project ID must be positive".to_owned(),
+                return Err(ForgeError::invalid_argument(
+                    "GitLab numeric project ID must be positive",
                 ));
             }
             return Ok(Self {
@@ -365,15 +381,31 @@ impl GitLabProjectRef {
 
         let (host, segments) = if trimmed.contains("://") {
             let parsed = Url::parse(trimmed).map_err(|error| {
-                ForgeError::InvalidArgument(format!("invalid GitLab project URL: {error}"))
+                ForgeError::invalid_argument(format!("invalid GitLab project URL: {error}"))
             })?;
+            if parsed.scheme() != "https" {
+                return Err(ForgeError::invalid_argument(format!(
+                    "GitLab project URL scheme `{}` is not allowed; expected `https://`",
+                    parsed.scheme()
+                )));
+            }
             if !parsed.username().is_empty() || parsed.password().is_some() {
-                return Err(ForgeError::InvalidArgument(
-                    "GitLab project URL must not contain embedded userinfo".to_owned(),
+                return Err(ForgeError::invalid_argument(
+                    "GitLab project URL must not contain embedded userinfo",
+                ));
+            }
+            if parsed.query().is_some() || parsed.fragment().is_some() {
+                return Err(ForgeError::invalid_argument(
+                    "GitLab project URL must not contain query parameters or fragments",
+                ));
+            }
+            if parsed.port() == Some(0) {
+                return Err(ForgeError::invalid_argument(
+                    "GitLab project URL port 0 is invalid",
                 ));
             }
             let host_str = parsed.host_str().ok_or_else(|| {
-                ForgeError::InvalidArgument("GitLab project URL is missing host".to_owned())
+                ForgeError::invalid_argument("GitLab project URL is missing host")
             })?;
             let host_with_port = match parsed.port() {
                 Some(port) => format!("{}:{port}", host_str.to_ascii_lowercase()),
@@ -407,7 +439,7 @@ impl GitLabProjectRef {
         };
 
         if segments.len() < 2 {
-            return Err(ForgeError::InvalidArgument(format!(
+            return Err(ForgeError::invalid_argument(format!(
                 "invalid GitLab project `{trimmed}`; expected `[host/]group[/subgroup]/project` or numeric ID"
             )));
         }
@@ -455,12 +487,12 @@ fn looks_like_host(segment: &str) -> bool {
 
 fn validate_repo_segment(segment: &str, label: &str) -> Result<(), ForgeError> {
     if segment.is_empty() || segment == "." || segment == ".." {
-        return Err(ForgeError::InvalidArgument(format!(
+        return Err(ForgeError::invalid_argument(format!(
             "{label} `{segment}` is invalid"
         )));
     }
     if segment.len() > 255 {
-        return Err(ForgeError::InvalidArgument(format!(
+        return Err(ForgeError::invalid_argument(format!(
             "{label} exceeds maximum length of 255 bytes"
         )));
     }
@@ -468,7 +500,7 @@ fn validate_repo_segment(segment: &str, label: &str) -> Result<(), ForgeError> {
         .bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
     if !valid {
-        return Err(ForgeError::InvalidArgument(format!(
+        return Err(ForgeError::invalid_argument(format!(
             "{label} `{segment}` contains unsupported characters"
         )));
     }
@@ -477,8 +509,8 @@ fn validate_repo_segment(segment: &str, label: &str) -> Result<(), ForgeError> {
 
 fn validate_host_token(host: &str) -> Result<(), ForgeError> {
     if host.is_empty() || host.len() > 255 {
-        return Err(ForgeError::InvalidArgument(
-            "forge host must be between 1 and 255 characters".to_owned(),
+        return Err(ForgeError::invalid_argument(
+            "forge host must be between 1 and 255 characters",
         ));
     }
     if host == "."
@@ -487,7 +519,7 @@ fn validate_host_token(host: &str) -> Result<(), ForgeError> {
         || host.ends_with('.')
         || host.contains("..")
     {
-        return Err(ForgeError::InvalidArgument(format!(
+        return Err(ForgeError::invalid_argument(format!(
             "forge host `{host}` is invalid"
         )));
     }
@@ -495,7 +527,7 @@ fn validate_host_token(host: &str) -> Result<(), ForgeError> {
         byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b':' | b'[' | b']')
     });
     if !valid_chars || !host.bytes().any(|byte| byte.is_ascii_alphanumeric()) {
-        return Err(ForgeError::InvalidArgument(format!(
+        return Err(ForgeError::invalid_argument(format!(
             "forge host `{host}` contains forbidden characters"
         )));
     }
@@ -657,19 +689,17 @@ impl PaginationLimits {
         self.max_items
     }
 
-    /// Compute effective `(per_page, max_pages, max_items)` for an invocation with optional caller overrides.
+    /// Compute effective `(per_page, max_pages, max_items)` for an invocation with optional caller
+    /// overrides, strictly clamped to this configuration's ceilings (`CS-37`).
     pub fn resolve(self, limit: Option<usize>, max_pages: Option<u32>) -> (u32, u32, usize) {
         let effective_items = limit.map_or(self.max_items, |requested| {
-            clamp_usize(requested, 1, HARD_MAX_ITEMS)
+            clamp_usize(requested, 1, self.max_items)
         });
         let effective_pages = max_pages.map_or(self.max_pages, |requested| {
-            clamp_u32(requested, 1, HARD_MAX_PAGES)
+            clamp_u32(requested, 1, self.max_pages)
         });
-        let desired_per_page = u32::try_from(effective_items).unwrap_or(HARD_MAX_PER_PAGE);
-        let effective_per_page = self
-            .per_page
-            .min(desired_per_page)
-            .clamp(1, HARD_MAX_PER_PAGE);
+        let desired_per_page = u32::try_from(effective_items).unwrap_or(self.per_page);
+        let effective_per_page = self.per_page.min(desired_per_page).clamp(1, self.per_page);
         (effective_per_page, effective_pages, effective_items)
     }
 }

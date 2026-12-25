@@ -7,7 +7,8 @@ use super::{
     GitHubInput,
     api::{
         GhCheckRunsResponseApi, GhCombinedStatusApi, GhWorkflowJobApi, GhWorkflowJobsResponseApi,
-        GhWorkflowRunApi, GhWorkflowRunsResponseApi, GitHubCallContext, link_header_has_next,
+        GhWorkflowRunApi, GhWorkflowRunsResponseApi, GitHubCallContext,
+        github_server_may_have_more,
     },
 };
 use crate::{
@@ -73,7 +74,6 @@ pub(crate) async fn execute_ci_runs(
         pages_fetched = pages_fetched.saturating_add(1);
         total_count = resp_body.total_count.or(total_count);
         let raw_len = resp_body.workflow_runs.len();
-        let link_next = link_header_has_next(resp.header("link"));
 
         for run in resp_body.workflow_runs {
             if runs.len() >= item_cap {
@@ -86,13 +86,13 @@ pub(crate) async fn execute_ci_runs(
         if truncated {
             break;
         }
-        let page_full = usize::try_from(per_page).is_ok_and(|size| raw_len >= size);
-        if raw_len == 0 || (!link_next && !page_full) {
+        if !github_server_may_have_more(resp.header("link"), raw_len, per_page) {
             break;
         }
-        if page == page_cap {
+        if runs.len() >= item_cap || page == page_cap {
             has_more = true;
             truncated = true;
+            break;
         }
     }
 
@@ -178,7 +178,6 @@ pub(crate) async fn execute_ci_run_get(
             .await?;
         pages_fetched = pages_fetched.saturating_add(1);
         let raw_len = page_resp.jobs.len();
-        let link_next = link_header_has_next(resp.header("link"));
         for job in page_resp.jobs {
             if jobs.len() >= item_cap {
                 has_more = true;
@@ -190,13 +189,13 @@ pub(crate) async fn execute_ci_run_get(
         if truncated {
             break;
         }
-        let page_full = usize::try_from(per_page).is_ok_and(|size| raw_len >= size);
-        if raw_len == 0 || (!link_next && !page_full) {
+        if !github_server_may_have_more(resp.header("link"), raw_len, per_page) {
             break;
         }
-        if page == page_cap {
+        if jobs.len() >= item_cap || page == page_cap {
             has_more = true;
             truncated = true;
+            break;
         }
     }
 

@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 use self::api::{DEFAULT_GITHUB_API_VERSION, GitHubCallContext};
 use crate::{
-    error::ForgeError,
+    error::{ForgeError, scrub_forge_error_message},
     format::truncate_output_with_limits,
     origin::{AllowedForgeOrigin, ForgeOriginPolicy},
     transport::ForgeTransport,
@@ -349,7 +349,9 @@ impl Tool for GitHubTool {
 
     fn invocation_capabilities(&self, arguments: &Value) -> Result<Vec<CapabilitySpec>, SdkError> {
         let input: GitHubInput = serde_json::from_value(arguments.clone()).map_err(|error| {
-            SdkError::InvalidArgument(format!("invalid github arguments: {error}"))
+            SdkError::InvalidArgument(scrub_forge_error_message(&format!(
+                "invalid github arguments: {error}"
+            )))
         })?;
         let repo = self.resolve_repo(&input).map_err(SdkError::from)?;
         let origin = self
@@ -408,7 +410,9 @@ impl Tool for GitHubTool {
 
         let input: GitHubInput = serde_json::from_value(invocation.arguments_json.clone())
             .map_err(|error| {
-                SdkError::InvalidArgument(format!("invalid github arguments: {error}"))
+                SdkError::InvalidArgument(scrub_forge_error_message(&format!(
+                    "invalid github arguments: {error}"
+                )))
             })?;
         let repo = self.resolve_repo(&input).map_err(SdkError::from)?;
         let origin = self
@@ -462,11 +466,10 @@ impl Tool for GitHubTool {
         }
         .map_err(SdkError::from)?;
 
-        let effective_max_bytes = input
-            .max_bytes
-            .map_or(self.config.truncation.max_output_bytes(), |requested| {
-                requested.clamp(256, HARD_MAX_OUTPUT_BYTES)
-            });
+        let configured_max_bytes = self.config.truncation.max_output_bytes();
+        let effective_max_bytes = input.max_bytes.map_or(configured_max_bytes, |requested| {
+            requested.clamp(256, configured_max_bytes)
+        });
         let (bounded_text, output_truncation) = truncate_output_with_limits(
             &raw_text,
             effective_max_bytes,

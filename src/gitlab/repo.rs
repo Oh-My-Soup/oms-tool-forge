@@ -113,15 +113,17 @@ pub(crate) async fn execute_file_get(
     {
         Ok((entry, _)) => entry,
         Err(ForgeError::ApiStatus { status: 404, .. }) if line_range.is_none() => {
-            // Fall back to repository tree listing when the path is a directory.
-            if let Ok(tree_out) =
-                list_tree_directory(call, Some(&file_path), git_ref, input, truncation).await
-            {
-                return Ok(tree_out);
+            // Fall back to repository tree listing when the path is a directory, propagating
+            // any non-404 transport, cancellation, policy, or upstream error fail-closed (`CS-34`).
+            match list_tree_directory(call, Some(&file_path), git_ref, input, truncation).await {
+                Ok(tree_out) => return Ok(tree_out),
+                Err(ForgeError::NotFound(_) | ForgeError::ApiStatus { status: 404, .. }) => {
+                    return Err(ForgeError::not_found(format!(
+                        "GitLab file or directory `{file_path}` at ref `{revision}` was not found"
+                    )));
+                }
+                Err(other) => return Err(other),
             }
-            return Err(ForgeError::NotFound(format!(
-                "GitLab file or directory `{file_path}` at ref `{revision}` was not found"
-            )));
         }
         Err(other) => return Err(other),
     };
@@ -214,7 +216,7 @@ async fn list_tree_directory(
         .await?;
 
     if dir_path.is_some() && entries.is_empty() {
-        return Err(ForgeError::NotFound(format!(
+        return Err(ForgeError::not_found(format!(
             "directory `{}` not found",
             dir_path.unwrap_or("/")
         )));

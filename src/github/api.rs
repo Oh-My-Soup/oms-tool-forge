@@ -184,7 +184,6 @@ impl GitHubCallContext<'_> {
             let (page_items, resp) = self.get_json::<Vec<T>>(api_path, &query).await?;
             pages_fetched = pages_fetched.saturating_add(1);
             let raw_len = page_items.len();
-            let link_has_next = link_header_has_next(resp.header("link"));
 
             for entry in page_items {
                 if !keep(&entry) {
@@ -201,15 +200,13 @@ impl GitHubCallContext<'_> {
             if truncated {
                 break;
             }
-            let page_is_full = usize::try_from(per_page).is_ok_and(|size| raw_len >= size);
-            let server_may_have_more =
-                link_has_next || (resp.header("link").is_none() && page_is_full);
-            if raw_len == 0 || !server_may_have_more {
+            if !github_server_may_have_more(resp.header("link"), raw_len, per_page) {
                 break;
             }
-            if page == page_cap {
+            if items.len() >= item_cap || page == page_cap {
                 has_more = true;
                 truncated = true;
+                break;
             }
         }
 
@@ -229,6 +226,23 @@ pub(crate) fn parse_github_json<T: DeserializeOwned>(
     serde_json::from_slice(&resp.body).map_err(|error| {
         ForgeError::MalformedResponse(format!("invalid JSON from GitHub API: {error}"))
     })
+}
+
+/// Determine whether a GitHub paginated endpoint may have another page after the current one,
+/// honoring an explicit `Link` header (including one lacking `rel="next"`) without ever following
+/// its raw URL.
+pub(crate) fn github_server_may_have_more(
+    link_header: Option<&str>,
+    raw_len: usize,
+    per_page: u32,
+) -> bool {
+    if raw_len == 0 {
+        return false;
+    }
+    if link_header_has_next(link_header) {
+        return true;
+    }
+    link_header.is_none() && usize::try_from(per_page).is_ok_and(|size| raw_len >= size)
 }
 
 /// Detect whether an HTTP `Link` header advertises a `rel="next"` page without trusting its URL.

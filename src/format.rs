@@ -114,10 +114,10 @@ fn split_optional_line_range(input: &str) -> Result<(&str, Option<LineRange>), F
     let prefix = input.get(..colon_idx).unwrap_or_default();
     if left.is_empty() {
         let tail = right.parse::<usize>().map_err(|_| {
-            ForgeError::InvalidArgument(format!("invalid tail line range `:{suffix}`"))
+            ForgeError::invalid_argument(format!("invalid tail line range `:{suffix}`"))
         })?;
         if tail == 0 {
-            return Err(ForgeError::InvalidArgument(format!(
+            return Err(ForgeError::invalid_argument(format!(
                 "invalid line range `:{suffix}`: tail line count must be positive"
             )));
         }
@@ -125,17 +125,17 @@ fn split_optional_line_range(input: &str) -> Result<(&str, Option<LineRange>), F
     }
 
     let start = left.parse::<usize>().map_err(|_| {
-        ForgeError::InvalidArgument(format!("invalid start line in range `:{suffix}`"))
+        ForgeError::invalid_argument(format!("invalid start line in range `:{suffix}`"))
     })?;
     let end = if right.is_empty() {
         None
     } else {
         Some(right.parse::<usize>().map_err(|_| {
-            ForgeError::InvalidArgument(format!("invalid end line in range `:{suffix}`"))
+            ForgeError::invalid_argument(format!("invalid end line in range `:{suffix}`"))
         })?)
     };
     if start == 0 || end.is_some_and(|end_line| end_line < start) {
-        return Err(ForgeError::InvalidArgument(format!(
+        return Err(ForgeError::invalid_argument(format!(
             "invalid line range `:{suffix}`: expected 1-indexed start <= end"
         )));
     }

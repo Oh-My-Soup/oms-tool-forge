@@ -23,7 +23,7 @@ pub(crate) async fn execute_issue_list(
         .filter(|val| !val.is_empty())
         .unwrap_or("opened");
     if !matches!(state, "opened" | "closed" | "all") {
-        return Err(ForgeError::InvalidArgument(format!(
+        return Err(ForgeError::invalid_argument(format!(
             "invalid GitLab issue state `{state}`; expected `opened`, `closed`, or `all`"
         )));
     }

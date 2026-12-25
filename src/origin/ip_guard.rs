@@ -14,7 +14,7 @@ pub(super) fn normalize_api_base_path(raw: &str) -> Result<String, ForgeError> {
         return Ok(String::new());
     }
     if !trimmed.starts_with('/') {
-        return Err(ForgeError::InvalidArgument(format!(
+        return Err(ForgeError::invalid_argument(format!(
             "API base path `{raw}` must start with '/'"
         )));
     }
@@ -203,6 +203,8 @@ fn ipv4_from_two_segments(high_seg: u16, low_seg: u16) -> Ipv4Addr {
     Ipv4Addr::new(oct0, oct1, oct2, oct3)
 }
 
+const AWS_EC2_IPV6_IMDS: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+
 fn validate_ipv6(
     addr: Ipv6Addr,
     allow_private_network: bool,
@@ -225,7 +227,7 @@ fn validate_ipv6(
             "loopback IPv6 address `::1` is blocked",
         ));
     }
-    // IPv4-mapped IPv6 (`::ffff:0:0/96`): never allow bypasses.
+    // IPv4-mapped IPv6 (`::ffff:0:0/96`): never allow dual-stack bypasses (even for public IPv4).
     if let Some(mapped) = addr.to_ipv4_mapped() {
         if let Err(inner) = validate_ipv4(mapped, false, false) {
             return Err(ForgeError::origin_denied(
@@ -233,6 +235,10 @@ fn validate_ipv6(
                 format!("IPv4-mapped IPv6 `{addr}` wraps blocked IPv4 `{mapped}`: {inner}"),
             ));
         }
+        return Err(ForgeError::origin_denied(
+            ForgeHostViolationKind::Ipv4MappedIpv6Bypass,
+            format!("IPv4-mapped IPv6 `{addr}` (`{mapped}`) is non-global and blocked"),
+        ));
     }
     // IPv4-translated (`::ffff:0:0:0/96`) and deprecated IPv4-compatible (`::a.b.c.d`)
     if seg0 == 0
@@ -284,11 +290,12 @@ fn validate_ipv6(
             format!("multicast IPv6 address `{addr}` is blocked"),
         ));
     }
-    // Link-local `fe80::/10`
-    if (seg0 & 0xffc0) == 0xfe80 {
+    // Link-local `fe80::/10` and AWS EC2 IPv6 IMDS (`fd00:ec2::254`) are ALWAYS blocked
+    // even when private corporate networks are enabled.
+    if (seg0 & 0xffc0) == 0xfe80 || addr == AWS_EC2_IPV6_IMDS {
         return Err(ForgeError::origin_denied(
             ForgeHostViolationKind::LinkLocalOrMetadata,
-            format!("link-local IPv6 address `{addr}` is blocked"),
+            format!("link-local / cloud metadata IPv6 address `{addr}` is blocked"),
         ));
     }
     // Deprecated site-local `fec0::/10`
@@ -298,7 +305,7 @@ fn validate_ipv6(
             format!("site-local IPv6 address `{addr}` is blocked"),
         ));
     }
-    // Unique local `fc00::/7`
+    // Unique local `fc00::/7` (AWS EC2 IPv6 IMDS `fd00:ec2::254` excluded above).
     if (seg0 & 0xfe00) == 0xfc00 {
         if allow_private_network {
             return Ok(());
@@ -308,11 +315,27 @@ fn validate_ipv6(
             format!("unique-local IPv6 address `{addr}` is blocked"),
         ));
     }
-    // Documentation `2001:db8::/32`
-    if seg0 == 0x2001 && seg1 == 0x0db8 {
+    // Fail closed on all prefixes outside the IANA global unicast range `2000::/3`
+    // (blocks `1::1`, RFC 6666 discard-only `100::/64`, `5f00::/16` SRv6, `fe00::/9`,
+    // NAT64 `64:ff9b::/96`, etc.).
+    if (seg0 & 0xe000) != 0x2000 {
         return Err(ForgeError::origin_denied(
             ForgeHostViolationKind::ReservedAddress,
-            format!("documentation IPv6 address `{addr}` is blocked"),
+            format!("non-global IPv6 address `{addr}` outside 2000::/3 is blocked"),
+        ));
+    }
+    // Non-global IETF special-purpose prefixes inside `2000::/3`:
+    // - `2001:0000::/23` IETF Protocol Assignments (Teredo `2001::/32`, benchmarking `2001:2::/48`,
+    //   ORCHID `2001:10::/28`, ORCHIDv2 `2001:20::/28`, DRIP `2001:30::/28`, etc.)
+    // - `2001:0db8::/32` Documentation (RFC 3849)
+    // - `3fff::/20` Documentation (RFC 9637)
+    let is_ietf_protocol = seg0 == 0x2001 && (seg1 & 0xfe00) == 0x0000;
+    let is_doc_rfc3849 = seg0 == 0x2001 && seg1 == 0x0db8;
+    let is_doc_rfc9637 = seg0 == 0x3fff && (seg1 & 0xf000) == 0x0000;
+    if is_ietf_protocol || is_doc_rfc3849 || is_doc_rfc9637 {
+        return Err(ForgeError::origin_denied(
+            ForgeHostViolationKind::ReservedAddress,
+            format!("reserved or non-global IPv6 address `{addr}` is blocked"),
         ));
     }
     Ok(())

@@ -31,7 +31,7 @@ pub(crate) async fn execute_pr_list(
         .filter(|val| !val.is_empty())
         .unwrap_or("open");
     if !matches!(state, "open" | "closed" | "all") {
-        return Err(ForgeError::InvalidArgument(format!(
+        return Err(ForgeError::invalid_argument(format!(
             "invalid GitHub PR state `{state}`; expected `open`, `closed`, or `all`"
         )));
     }
@@ -537,6 +537,11 @@ pub(crate) async fn execute_pr_comment(
         .filter(|val| !val.is_empty());
 
     if let Some(reply_to) = input.in_reply_to {
+        if reply_to == 0 {
+            return Err(ForgeError::invalid_argument(
+                "`in_reply_to` must be a positive integer (>= 1)",
+            ));
+        }
         let api_path = call.repo_api_path(&format!("/pulls/{number}/comments"));
         let created = call
             .post_json::<GhPullReviewCommentApi>(
@@ -591,7 +596,7 @@ pub(crate) async fn execute_pr_comment(
             .filter(|val| !val.is_empty())
             .unwrap_or("RIGHT");
         if !matches!(side, "LEFT" | "RIGHT") {
-            return Err(ForgeError::InvalidArgument(format!(
+            return Err(ForgeError::invalid_argument(format!(
                 "invalid `side` `{side}`; expected `LEFT` or `RIGHT`"
             )));
         }
@@ -670,7 +675,7 @@ pub(crate) async fn execute_pr_review(
         })?
         .to_ascii_uppercase();
     if !matches!(event.as_str(), "APPROVE" | "REQUEST_CHANGES" | "COMMENT") {
-        return Err(ForgeError::InvalidArgument(format!(
+        return Err(ForgeError::invalid_argument(format!(
             "invalid `review_event` `{event}`; expected `APPROVE`, `REQUEST_CHANGES`, or `COMMENT`"
         )));
     }

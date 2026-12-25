@@ -31,7 +31,8 @@ pub enum ForgeHostViolationKind {
     LoopbackAddress,
     /// Private RFC 1918 or IPv6 unique-local address is blocked.
     PrivateAddress,
-    /// Link-local or cloud metadata address (`169.254.0.0/16`, `fe80::/10`) is blocked.
+    /// Link-local or cloud metadata address (`169.254.0.0/16`, `100.100.100.200`, `fe80::/10`,
+    /// `fd00:ec2::254`) is blocked.
     LinkLocalOrMetadata,
     /// Carrier-grade NAT range (`100.64.0.0/10`) is blocked.
     CgnatAddress,
@@ -128,6 +129,16 @@ pub enum ForgeError {
 }
 
 impl ForgeError {
+    /// Construct a credential-scrubbed [`ForgeError::InvalidArgument`].
+    pub fn invalid_argument(detail: impl Into<String>) -> Self {
+        Self::InvalidArgument(scrub_forge_error_message(&detail.into()))
+    }
+
+    /// Construct a credential-scrubbed [`ForgeError::NotFound`].
+    pub fn not_found(detail: impl Into<String>) -> Self {
+        Self::NotFound(scrub_forge_error_message(&detail.into()))
+    }
+
     /// Construct a credential-scrubbed [`ForgeError::OriginDenied`].
     pub fn origin_denied(kind: ForgeHostViolationKind, detail: impl Into<String>) -> Self {
         Self::OriginDenied {
@@ -173,26 +184,34 @@ impl ForgeError {
 impl From<ForgeError> for SdkError {
     fn from(error: ForgeError) -> Self {
         match error {
-            ForgeError::OriginDenied { kind, detail } => {
-                Self::CapabilityDenied(format!("forge origin denied ({kind}): {detail}"))
+            ForgeError::OriginDenied { kind, detail } => Self::CapabilityDenied(
+                scrub_forge_error_message(&format!("forge origin denied ({kind}): {detail}")),
+            ),
+            ForgeError::RedirectDenied(reason) => {
+                Self::CapabilityDenied(scrub_forge_error_message(&reason))
             }
-            ForgeError::RedirectDenied(reason) => Self::CapabilityDenied(reason),
-            ForgeError::InvalidArgument(reason) => Self::InvalidArgument(reason),
-            ForgeError::NotFound(reason) => Self::NotFound(reason),
+            ForgeError::InvalidArgument(reason) => {
+                Self::InvalidArgument(scrub_forge_error_message(&reason))
+            }
+            ForgeError::NotFound(reason) => Self::NotFound(scrub_forge_error_message(&reason)),
             ForgeError::ApiStatus {
                 forge,
                 status: 404,
                 detail,
                 ..
-            } => Self::NotFound(format!("{forge} resource not found (HTTP 404): {detail}")),
+            } => Self::NotFound(scrub_forge_error_message(&format!(
+                "{forge} resource not found (HTTP 404): {detail}"
+            ))),
             ForgeError::ApiStatus {
                 forge,
                 status: status @ (401 | 403),
                 detail,
                 ..
-            } => Self::CapabilityDenied(format!("{forge} API denied (HTTP {status}): {detail}")),
-            ForgeError::TimedOut(reason) => Self::TimedOut(reason),
-            ForgeError::Cancelled(reason) => Self::Cancelled(reason),
+            } => Self::CapabilityDenied(scrub_forge_error_message(&format!(
+                "{forge} API denied (HTTP {status}): {detail}"
+            ))),
+            ForgeError::TimedOut(reason) => Self::TimedOut(scrub_forge_error_message(&reason)),
+            ForgeError::Cancelled(reason) => Self::Cancelled(scrub_forge_error_message(&reason)),
             ForgeError::Contract(contract_err) => Self::Contract(contract_err),
             ForgeError::Sdk(sdk_err) => sdk_err,
             other => Self::Internal(scrub_forge_error_message(&other.to_string())),
@@ -268,6 +287,18 @@ const NAMED_FORGE_SECRET_KEYS: &[&[u8]] = &[
     b"set-cookie",
 ];
 
+const EQ_ONLY_FORGE_SECRET_KEYS: &[&[u8]] = &[
+    b"auth_token",
+    b"auth-token",
+    b"token",
+    b"password",
+    b"passwd",
+    b"pwd",
+    b"secret",
+];
+
+const MAX_FORGE_SCRUB_SCAN_BYTES: usize = 8 * 1024;
+
 /// Returns `true` if `header_name` carries credentials and must be redacted/forbidden from caller maps.
 pub(crate) fn is_sensitive_header_name(header_name: &str) -> bool {
     SENSITIVE_HEADER_NAMES
@@ -294,14 +325,21 @@ pub(crate) fn redact_header_map_for_debug(
 
 /// Scrub forge tokens, auth headers, and URL userinfo from error text (`CS-54`, `CS-56`).
 pub fn scrub_forge_error_message(raw: &str) -> String {
-    let base = scrub_error_message(raw);
-    scrub_forge_secrets(&base)
+    let scan_end = raw.floor_char_boundary(raw.len().min(MAX_FORGE_SCRUB_SCAN_BYTES));
+    let prefix = raw.get(..scan_end).unwrap_or_default();
+    let forge_scrubbed = scrub_forge_secrets(prefix);
+    scrub_error_message(&forge_scrubbed)
 }
 
 /// Scrub forge tokens and credentials from a bounded raw HTTP error response body excerpt.
 pub fn scrub_forge_body_excerpt(body: &[u8]) -> String {
-    let base = scrub_raw_body_excerpt(body);
-    scrub_forge_secrets(&base)
+    let trimmed = body.trim_ascii_start();
+    let head = trimmed
+        .get(..=MAX_FORGE_SCRUB_SCAN_BYTES)
+        .unwrap_or(trimmed);
+    let lossy = String::from_utf8_lossy(head);
+    let forge_scrubbed = scrub_forge_secrets(lossy.trim());
+    scrub_raw_body_excerpt(forge_scrubbed.as_bytes())
 }
 
 /// Scrub credentials and sensitive query parameters from a URL string for safe diagnostics (`CS-54`).
@@ -406,15 +444,23 @@ fn match_auth_scheme(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
 
 fn match_named_forge_secret(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
     let rest = bytes.get(start..)?;
-    let key = NAMED_FORGE_SECRET_KEYS
+    let (key_len, allow_colon) = if let Some(key) = NAMED_FORGE_SECRET_KEYS
         .iter()
-        .find(|candidate| starts_with_ignore_ascii_case(rest, candidate))?;
+        .find(|candidate| starts_with_ignore_ascii_case(rest, candidate))
+    {
+        (key.len(), true)
+    } else {
+        let key = EQ_ONLY_FORGE_SECRET_KEYS
+            .iter()
+            .find(|candidate| starts_with_ignore_ascii_case(rest, candidate))?;
+        (key.len(), false)
+    };
     let sep_pos = skip_spaces(
         bytes,
-        skip_optional_quote(bytes, start.saturating_add(key.len())),
+        skip_optional_quote(bytes, start.saturating_add(key_len)),
     );
     let sep = *bytes.get(sep_pos)?;
-    if sep != b'=' && sep != b':' {
+    if sep != b'=' && !(allow_colon && sep == b':') {
         return None;
     }
     let value_start = skip_optional_quote(bytes, skip_spaces(bytes, sep_pos.saturating_add(1)));

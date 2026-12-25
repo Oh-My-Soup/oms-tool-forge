@@ -30,7 +30,7 @@ pub(crate) async fn execute_mr_list(
         .filter(|val| !val.is_empty())
         .unwrap_or("opened");
     if !matches!(state, "opened" | "closed" | "locked" | "merged" | "all") {
-        return Err(ForgeError::InvalidArgument(format!(
+        return Err(ForgeError::invalid_argument(format!(
             "invalid GitLab MR state `{state}`; expected `opened`, `closed`, `locked`, `merged`, or `all`"
         )));
     }
@@ -717,6 +717,17 @@ pub(crate) async fn execute_mr_review(
                 .map(str::trim)
                 .filter(|val| !val.is_empty())
             {
+                if input.line == Some(0) {
+                    return Err(ForgeError::invalid_argument(
+                        "`line` must be a positive integer (>= 1)",
+                    ));
+                }
+                if input.old_line == Some(0) {
+                    return Err(ForgeError::invalid_argument(
+                        "`old_line` must be a positive integer (>= 1)",
+                    ));
+                }
+
                 let mr_path = call.project_api_path(&format!("/merge_requests/{iid}"));
                 let (merge_req, _) = call.get_json::<GlMrApi>(&mr_path, &[]).await?;
                 let diff_refs = merge_req.diff_refs.ok_or_else(|| {
@@ -748,19 +759,9 @@ pub(crate) async fn execute_mr_review(
                 position.insert("old_path".to_owned(), Value::String(file_path.to_owned()));
                 position.insert("new_path".to_owned(), Value::String(file_path.to_owned()));
                 if let Some(new_line) = input.line {
-                    if new_line == 0 {
-                        return Err(ForgeError::InvalidArgument(
-                            "`line` must be a positive integer (>= 1)".to_owned(),
-                        ));
-                    }
                     position.insert("new_line".to_owned(), json!(new_line));
                 }
                 if let Some(old_line) = input.old_line {
-                    if old_line == 0 {
-                        return Err(ForgeError::InvalidArgument(
-                            "`old_line` must be a positive integer (>= 1)".to_owned(),
-                        ));
-                    }
                     position.insert("old_line".to_owned(), json!(old_line));
                 }
                 payload.insert("position".to_owned(), Value::Object(position));
@@ -787,7 +788,7 @@ pub(crate) async fn execute_mr_review(
             });
             Ok((lines.join("\n"), details))
         }
-        other => Err(ForgeError::InvalidArgument(format!(
+        other => Err(ForgeError::invalid_argument(format!(
             "invalid GitLab `review_action` `{other}`; expected `approve`, `unapprove`, `comment`, `request_changes`, `resolve`, or `unresolve`"
         ))),
     }

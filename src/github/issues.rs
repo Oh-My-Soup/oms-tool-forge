@@ -24,7 +24,7 @@ pub(crate) async fn execute_issue_list(
         .filter(|val| !val.is_empty())
         .unwrap_or("open");
     if !matches!(state, "open" | "closed" | "all") {
-        return Err(ForgeError::InvalidArgument(format!(
+        return Err(ForgeError::invalid_argument(format!(
             "invalid GitHub issue state `{state}`; expected `open`, `closed`, or `all`"
         )));
     }
@@ -347,16 +347,6 @@ pub(crate) async fn execute_issue_close(
         ForgeError::InvalidArgument("`issue_number` is required for `issue_close`".to_owned())
     })?;
 
-    let mut posted_comment: Option<GhCommentApi> = None;
-    let closing_body = normalize_block(input.body.as_deref());
-    if !closing_body.trim().is_empty() {
-        let comment_path = call.repo_api_path(&format!("/issues/{number}/comments"));
-        let comment = call
-            .post_json::<GhCommentApi>(&comment_path, &json!({ "body": closing_body }))
-            .await?;
-        posted_comment = Some(comment);
-    }
-
     let mut payload = Map::new();
     payload.insert("state".to_owned(), Value::String("closed".to_owned()));
     if let Some(reason) = input
@@ -366,11 +356,21 @@ pub(crate) async fn execute_issue_close(
         .filter(|val| !val.is_empty())
     {
         if !matches!(reason, "completed" | "not_planned") {
-            return Err(ForgeError::InvalidArgument(format!(
+            return Err(ForgeError::invalid_argument(format!(
                 "invalid GitHub `state_reason` `{reason}`; expected `completed` or `not_planned`"
             )));
         }
         payload.insert("state_reason".to_owned(), Value::String(reason.to_owned()));
+    }
+
+    let mut posted_comment: Option<GhCommentApi> = None;
+    let closing_body = normalize_block(input.body.as_deref());
+    if !closing_body.trim().is_empty() {
+        let comment_path = call.repo_api_path(&format!("/issues/{number}/comments"));
+        let comment = call
+            .post_json::<GhCommentApi>(&comment_path, &json!({ "body": closing_body }))
+            .await?;
+        posted_comment = Some(comment);
     }
 
     let api_path = call.repo_api_path(&format!("/issues/{number}"));

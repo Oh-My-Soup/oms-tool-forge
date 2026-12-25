@@ -283,10 +283,14 @@ impl HttpCredentialBroker for ReqwestKeylessBroker {
                 )));
             }
             let header_name = HeaderName::from_bytes(raw_name.as_bytes()).map_err(|error| {
-                SdkError::InvalidArgument(format!("invalid header name `{raw_name}`: {error}"))
+                SdkError::InvalidArgument(scrub_forge_error_message(&format!(
+                    "invalid header name `{raw_name}`: {error}"
+                )))
             })?;
             let header_value = HeaderValue::from_str(raw_val).map_err(|error| {
-                SdkError::InvalidArgument(format!("invalid header value for `{raw_name}`: {error}"))
+                SdkError::InvalidArgument(scrub_forge_error_message(&format!(
+                    "invalid header value for `{raw_name}`: {error}"
+                )))
             })?;
             builder = builder.header(header_name, header_value);
         }
@@ -364,8 +368,8 @@ fn parse_reqwest_method(raw: &str) -> Result<Method, SdkError> {
         "PUT" => Ok(ForgeHttpMethod::Put.to_reqwest()),
         "PATCH" => Ok(ForgeHttpMethod::Patch.to_reqwest()),
         "DELETE" => Ok(ForgeHttpMethod::Delete.to_reqwest()),
-        other => Err(SdkError::InvalidArgument(format!(
-            "unsupported HTTP method `{other}`"
+        other => Err(SdkError::InvalidArgument(scrub_forge_error_message(
+            &format!("unsupported HTTP method `{other}`"),
         ))),
     }
 }

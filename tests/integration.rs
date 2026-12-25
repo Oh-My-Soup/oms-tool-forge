@@ -13,7 +13,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -35,9 +35,10 @@ use oms_sdk::{
 use oms_security_runtime::{LiveEpochFence, ScopedHttpCredentialBroker, StreamingLiteralRedactor};
 use oms_tool_forge::{
     AllowedForgeOrigin, ForgeError, ForgeHostViolationKind, ForgeHttpMethod, ForgeOriginPolicy,
-    ForgeRequest, ForgeTransport, GitHubConfig, GitHubTool, GitLabConfig, GitLabTool,
-    InstantRetrySleeper, PaginationLimits, SecretBinding, StaticDnsResolver, TruncationLimits,
-    github_broker_secret_entry, gitlab_broker_secret_entry,
+    ForgeRequest, ForgeTransport, GitHubConfig, GitHubRepoRef, GitHubTool, GitLabConfig,
+    GitLabProjectRef, GitLabTool, InstantRetrySleeper, PaginationLimits, SecretBinding,
+    StaticDnsResolver, TruncationLimits, github_broker_secret_entry, gitlab_broker_secret_entry,
+    validate_forge_ip,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -2302,4 +2303,975 @@ async fn origin_policy_denies_cloud_metadata_loopback_and_ipv6_bypass_even_with_
             ..
         }
     ));
+}
+
+// ============================================================================
+// Security & Correctness Remediation Regression Tests
+// ============================================================================
+
+#[tokio::test]
+async fn ipv6_guard_blocks_aws_imds_even_with_private_opt_in_and_fails_closed_outside_global_unicast()
+ {
+    let aws_imds_v6: IpAddr = "fd00:ec2::254".parse().unwrap();
+    for allow_private in [false, true] {
+        let err = validate_forge_ip(aws_imds_v6, allow_private, false).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ForgeError::OriginDenied {
+                    kind: ForgeHostViolationKind::LinkLocalOrMetadata,
+                    ..
+                }
+            ),
+            "expected LinkLocalOrMetadata for fd00:ec2::254 (allow_private={allow_private}), got {err:?}"
+        );
+    }
+
+    // Genuine corporate ULA remains blocked by default and permitted only with private opt-in.
+    let corp_ula: IpAddr = "fd12:3456:789a::1".parse().unwrap();
+    assert!(matches!(
+        validate_forge_ip(corp_ula, false, false).unwrap_err(),
+        ForgeError::OriginDenied {
+            kind: ForgeHostViolationKind::PrivateAddress,
+            ..
+        }
+    ));
+    assert!(validate_forge_ip(corp_ula, true, false).is_ok());
+
+    // Fail-closed non-global and IETF special-purpose IPv6 addresses are unconditionally blocked.
+    let blocked_cases: &[(&str, ForgeHostViolationKind)] = &[
+        ("100::1", ForgeHostViolationKind::ReservedAddress),
+        ("fe00::1", ForgeHostViolationKind::ReservedAddress),
+        ("fe7f::1", ForgeHostViolationKind::ReservedAddress),
+        ("5f00::1", ForgeHostViolationKind::ReservedAddress),
+        ("1::1", ForgeHostViolationKind::ReservedAddress),
+        (
+            "::ffff:93.184.216.34",
+            ForgeHostViolationKind::Ipv4MappedIpv6Bypass,
+        ),
+        (
+            "64:ff9b::93.184.216.34",
+            ForgeHostViolationKind::ReservedAddress,
+        ),
+        ("2001:2::1", ForgeHostViolationKind::ReservedAddress),
+        ("2001:10::1", ForgeHostViolationKind::ReservedAddress),
+        ("2001:20::1", ForgeHostViolationKind::ReservedAddress),
+        ("2001:db8::1", ForgeHostViolationKind::ReservedAddress),
+        ("3fff::1", ForgeHostViolationKind::ReservedAddress),
+        ("3fff:0fff::1", ForgeHostViolationKind::ReservedAddress),
+        (
+            "2001:0000:4136:e378:8000:63bf:a247:27dd",
+            ForgeHostViolationKind::ReservedAddress,
+        ),
+    ];
+    for (raw_ip, expected_kind) in blocked_cases {
+        let parsed: Ipv6Addr = raw_ip.parse().unwrap();
+        for allow_private in [false, true] {
+            let err = validate_forge_ip(IpAddr::V6(parsed), allow_private, false).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ForgeError::OriginDenied { kind, .. } if kind == *expected_kind
+                ),
+                "wrong error for {raw_ip} (allow_private={allow_private}): {err:?}"
+            );
+        }
+    }
+
+    // Legitimate global unicast IPv6 addresses inside 2000::/3 succeed.
+    for allowed_ip in [
+        "2606:50c0:8000::153",
+        "2001:4860:4860::8888",
+        "3fff:1000::1",
+    ] {
+        let parsed: Ipv6Addr = allowed_ip.parse().unwrap();
+        assert!(
+            validate_forge_ip(IpAddr::V6(parsed), false, false).is_ok(),
+            "expected global unicast {allowed_ip} to be allowed"
+        );
+    }
+
+    // End-to-end policy check: AWS IPv6 IMDS is denied even on a private-network Enterprise origin.
+    let resolver = StaticDnsResolver::new()
+        .with_record("imds-v6.corp.example", vec![aws_imds_v6])
+        .with_record("ula.corp.example", vec![corp_ula]);
+    let policy = ForgeOriginPolicy::github_default(None)
+        .with_allowed_origin(
+            AllowedForgeOrigin::github_enterprise("https://imds-v6.corp.example", None)
+                .unwrap()
+                .with_allow_private_network(true),
+        )
+        .with_allowed_origin(
+            AllowedForgeOrigin::github_enterprise("https://ula.corp.example", None)
+                .unwrap()
+                .with_allow_private_network(true),
+        )
+        .with_resolver(Arc::new(resolver));
+
+    let imds_err = policy
+        .validate_and_resolve(&Url::parse("https://imds-v6.corp.example/api/v3/repos/a/b").unwrap())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        imds_err,
+        ForgeError::OriginDenied {
+            kind: ForgeHostViolationKind::LinkLocalOrMetadata,
+            ..
+        }
+    ));
+    assert!(
+        policy
+            .validate_and_resolve(&Url::parse("https://ula.corp.example/api/v3/repos/a/b").unwrap())
+            .await
+            .is_ok()
+    );
+}
+
+#[test]
+fn replacing_default_origin_synchronizes_invocation_capabilities_with_transport_secret() {
+    let secret_handle = SecretHandleId::new("gh-replaced-default").unwrap();
+    let replacement =
+        AllowedForgeOrigin::github_cloud(Some(SecretBinding::github_bearer(secret_handle.clone())));
+    let secondary =
+        AllowedForgeOrigin::github_enterprise("https://ghe.corp.example", None).unwrap();
+
+    let policy = ForgeOriginPolicy::github_default(None)
+        .with_allowed_origin(replacement)
+        .with_allowed_origin(secondary);
+
+    assert_eq!(
+        policy.default_origin().secret().map(|sec| &sec.handle),
+        Some(&secret_handle)
+    );
+    assert_eq!(
+        policy
+            .resolve_host(None)
+            .unwrap()
+            .secret()
+            .map(|sec| &sec.handle),
+        Some(&secret_handle)
+    );
+
+    let transport = Arc::new(ForgeTransport::unauthenticated(policy.clone()));
+    let tool = GitHubTool::new(transport, GitHubConfig::new(policy));
+    let caps = tool
+        .invocation_capabilities(&json!({ "op": "repo_get", "repo": "acme/widget" }))
+        .unwrap();
+    assert!(
+        caps.contains(&CapabilitySpec::SecretUse {
+            secret_handle,
+            destination_origin: "https://api.github.com:443".to_owned(),
+            operation: "github:repo_get".to_owned(),
+        }),
+        "expected SecretUse for replaced default origin, got {caps:?}"
+    );
+}
+
+#[tokio::test]
+async fn caller_arguments_cannot_exceed_operator_configured_pagination_and_truncation_ceilings() {
+    let tight_pagination = PaginationLimits::new(2, 2, 3);
+    assert_eq!(tight_pagination.resolve(Some(200), Some(10)), (2, 2, 3));
+    assert_eq!(tight_pagination.resolve(Some(1), Some(1)), (1, 1, 1));
+
+    let (github_url, github_log, github_server) = spawn_mock_server(Arc::new(|req| {
+        if req.target.starts_with("/repos/acme/capped/issues?") {
+            let body = json!([
+                { "number": 1, "title": format!("Issue one {}", "a".repeat(200)), "state": "open" },
+                { "number": 2, "title": format!("Issue two {}", "b".repeat(200)), "state": "open" }
+            ]);
+            return MockReply::json("200 OK", &body).with_header(
+                "Link",
+                "<https://api.github.com/repos/acme/capped/issues?page=2>; rel=\"next\"",
+            );
+        }
+        MockReply::json("404 Not Found", &json!({ "unexpected": req.target }))
+    }))
+    .await;
+
+    let github_origin = AllowedForgeOrigin::for_local_test(&github_url, "", None).unwrap();
+    let github_config = GitHubConfig::new(ForgeOriginPolicy::new(github_origin))
+        .with_pagination(PaginationLimits::new(2, 1, 2))
+        .with_truncation(TruncationLimits::default().with_max_output_bytes(300));
+    let github_tool = GitHubTool::new(
+        Arc::new(ForgeTransport::unauthenticated(
+            github_config.origin_policy.clone(),
+        )),
+        github_config,
+    );
+
+    let github_out = github_tool
+        .execute(
+            mock_invocation(
+                "github",
+                json!({
+                    "op": "issue_list",
+                    "repo": "acme/capped",
+                    "limit": 200,
+                    "max_pages": 10,
+                    "max_bytes": 200_000
+                }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(github_out.details_json["pagination"]["pages_fetched"], 1);
+    assert_eq!(github_out.details_json["pagination"]["items_returned"], 2);
+    assert_eq!(github_log.lock().unwrap().len(), 1);
+    assert!(output_text(&github_out).len() <= 300);
+    assert_eq!(
+        github_out.details_json["output_truncation"]["truncated"],
+        true
+    );
+
+    let (gitlab_url, gitlab_log, gitlab_server) = spawn_mock_server(Arc::new(|req| {
+        let proj = "/api/v4/projects/team%2Fcapped";
+        match req.target.as_str() {
+            path if path.starts_with(&format!("{proj}/issues?")) => MockReply::json(
+                "200 OK",
+                &json!([
+                    { "iid": 1, "title": format!("GL one {}", "x".repeat(200)), "state": "opened" },
+                    { "iid": 2, "title": format!("GL two {}", "y".repeat(200)), "state": "opened" }
+                ]),
+            )
+            .with_header("x-next-page", "2"),
+            path if path == format!("{proj}/jobs/42") => MockReply::json(
+                "200 OK",
+                &json!({ "id": 42, "name": "build", "status": "failed", "stage": "test" }),
+            ),
+            path if path == format!("{proj}/jobs/42/trace") => MockReply::text(
+                "200 OK",
+                "text/plain",
+                b"line 1\nline 2\nline 3\nline 4\nline 5\nline 6\n".to_vec(),
+            ),
+            other => MockReply::json("404 Not Found", &json!({ "unexpected": other })),
+        }
+    }))
+    .await;
+
+    let gitlab_origin = AllowedForgeOrigin::for_local_test(&gitlab_url, "/api/v4", None).unwrap();
+    let gitlab_config = GitLabConfig::new(ForgeOriginPolicy::new(gitlab_origin))
+        .with_pagination(PaginationLimits::new(2, 1, 2))
+        .with_truncation(
+            TruncationLimits::default()
+                .with_max_output_bytes(300)
+                .with_max_log_tail_lines(2),
+        );
+    let gitlab_tool = GitLabTool::new(
+        Arc::new(ForgeTransport::unauthenticated(
+            gitlab_config.origin_policy.clone(),
+        )),
+        gitlab_config,
+    );
+
+    let gitlab_list = gitlab_tool
+        .execute(
+            mock_invocation(
+                "gitlab",
+                json!({
+                    "op": "issue_list",
+                    "project": "team/capped",
+                    "limit": 200,
+                    "max_pages": 10,
+                    "max_bytes": 200_000
+                }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(gitlab_list.details_json["pagination"]["pages_fetched"], 1);
+    assert_eq!(gitlab_list.details_json["pagination"]["items_returned"], 2);
+    assert_eq!(gitlab_log.lock().unwrap().len(), 1);
+    assert!(output_text(&gitlab_list).len() <= 300);
+
+    let gitlab_log_out = gitlab_tool
+        .execute(
+            mock_invocation(
+                "gitlab",
+                json!({
+                    "op": "ci_job_log",
+                    "project": "team/capped",
+                    "job_id": 42,
+                    "tail": 500,
+                    "max_bytes": 200_000
+                }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(gitlab_log_out.details_json["returned_lines"], 2);
+    assert_eq!(gitlab_log_out.details_json["total_lines"], 6);
+    assert_eq!(gitlab_log_out.details_json["log_truncated"], true);
+    assert!(output_text(&gitlab_log_out).len() <= 300);
+
+    github_server.abort();
+    gitlab_server.abort();
+}
+
+#[tokio::test]
+async fn invalid_arguments_fail_before_dispatching_any_network_requests() {
+    let (base_url, recorded, server) = spawn_mock_server(Arc::new(|_req| {
+        MockReply::json(
+            "500 Internal Server Error",
+            &json!({ "error": "network must not be contacted" }),
+        )
+    }))
+    .await;
+
+    let github_origin = AllowedForgeOrigin::for_local_test(&base_url, "", None).unwrap();
+    let github_config = GitHubConfig::new(ForgeOriginPolicy::new(github_origin));
+    let github_tool = GitHubTool::new(
+        Arc::new(ForgeTransport::unauthenticated(
+            github_config.origin_policy.clone(),
+        )),
+        github_config,
+    );
+
+    // GitHub issue_close validates `state_reason` BEFORE posting closing `body` comment.
+    let close_err = github_tool
+        .execute(
+            mock_invocation(
+                "github",
+                json!({
+                    "op": "issue_close",
+                    "repo": "acme/widget",
+                    "issue_number": 5,
+                    "body": "Must not be posted",
+                    "state_reason": "invalid_reason"
+                }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(close_err, SdkError::InvalidArgument(_)),
+        "{close_err:?}"
+    );
+    assert_eq!(recorded.lock().unwrap().len(), 0);
+
+    // GitHub pr_comment rejects `in_reply_to: 0` before any network call.
+    let reply_err = github_tool
+        .execute(
+            mock_invocation(
+                "github",
+                json!({
+                    "op": "pr_comment",
+                    "repo": "acme/widget",
+                    "pr_number": 7,
+                    "in_reply_to": 0,
+                    "body": "Reply body"
+                }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(reply_err, SdkError::InvalidArgument(_)),
+        "{reply_err:?}"
+    );
+    assert_eq!(recorded.lock().unwrap().len(), 0);
+
+    let gitlab_origin = AllowedForgeOrigin::for_local_test(&base_url, "/api/v4", None).unwrap();
+    let gitlab_config = GitLabConfig::new(ForgeOriginPolicy::new(gitlab_origin));
+    let gitlab_tool = GitLabTool::new(
+        Arc::new(ForgeTransport::unauthenticated(
+            gitlab_config.origin_policy.clone(),
+        )),
+        gitlab_config,
+    );
+
+    // GitLab mr_review validates `line == 0` and `old_line == 0` BEFORE fetching MR `diff_refs`.
+    for bad_args in [
+        json!({
+            "op": "mr_review",
+            "project": "team/app",
+            "mr_iid": 12,
+            "review_action": "comment",
+            "path": "src/lib.rs",
+            "line": 0,
+            "body": "Inline comment"
+        }),
+        json!({
+            "op": "mr_review",
+            "project": "team/app",
+            "mr_iid": 12,
+            "review_action": "request_changes",
+            "path": "src/lib.rs",
+            "old_line": 0,
+            "body": "Inline comment"
+        }),
+    ] {
+        let rev_err = gitlab_tool
+            .execute(mock_invocation("gitlab", bad_args), mock_ctx())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(rev_err, SdkError::InvalidArgument(_)),
+            "{rev_err:?}"
+        );
+        assert_eq!(recorded.lock().unwrap().len(), 0);
+    }
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn gitlab_file_get_directory_fallback_propagates_non_not_found_errors() {
+    let tree_mode = Arc::new(AtomicUsize::new(0));
+    let mode_srv = Arc::clone(&tree_mode);
+
+    let (base_url, _recorded, server) = spawn_mock_server(Arc::new(move |req| {
+        let proj = "/api/v4/projects/team%2Fapp";
+        if req.target.starts_with(&format!("{proj}/repository/files/")) {
+            return MockReply::json("404 Not Found", &json!({ "message": "404 File Not Found" }));
+        }
+        if req.target.starts_with(&format!("{proj}/repository/tree")) {
+            return match mode_srv.load(Ordering::SeqCst) {
+                0 => MockReply::json(
+                    "500 Internal Server Error",
+                    &json!({ "message": "tree backend down" }),
+                ),
+                1 => MockReply::json("403 Forbidden", &json!({ "message": "forbidden" })),
+                2 => MockReply::text("302 Found", "text/plain", Vec::new())
+                    .with_header("Location", "https://attacker.example/tree"),
+                3 => MockReply::json("404 Not Found", &json!({ "message": "not found" })),
+                _ => MockReply::json("200 OK", &json!([])),
+            };
+        }
+        MockReply::json("404 Not Found", &json!({ "unexpected": req.target }))
+    }))
+    .await;
+
+    let origin = AllowedForgeOrigin::for_local_test(&base_url, "/api/v4", None).unwrap();
+    let retry_policy = RetryPolicy::no_retry();
+    let config = GitLabConfig::new(ForgeOriginPolicy::new(origin)).with_retry_policy(retry_policy);
+    let transport = Arc::new(
+        ForgeTransport::unauthenticated(config.origin_policy.clone())
+            .with_retry_policy(retry_policy),
+    );
+    let tool = GitLabTool::new(transport, config);
+
+    // 1. Upstream HTTP 500 on tree fallback propagates as Internal (never misreported as NotFound).
+    tree_mode.store(0, Ordering::SeqCst);
+    let err_server = tool
+        .execute(
+            mock_invocation(
+                "gitlab",
+                json!({ "op": "file_get", "project": "team/app", "path": "docs" }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_server, SdkError::Internal(_)),
+        "{err_server:?}"
+    );
+
+    // 2. Upstream HTTP 403 propagates as CapabilityDenied.
+    tree_mode.store(1, Ordering::SeqCst);
+    let err_forbidden = tool
+        .execute(
+            mock_invocation(
+                "gitlab",
+                json!({ "op": "file_get", "project": "team/app", "path": "docs" }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_forbidden, SdkError::CapabilityDenied(_)),
+        "{err_forbidden:?}"
+    );
+
+    // 3. HTTP 302 redirect on tree fallback propagates as CapabilityDenied (redirect denied).
+    tree_mode.store(2, Ordering::SeqCst);
+    let err_redirect = tool
+        .execute(
+            mock_invocation(
+                "gitlab",
+                json!({ "op": "file_get", "project": "team/app", "path": "docs" }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_redirect, SdkError::CapabilityDenied(_)),
+        "{err_redirect:?}"
+    );
+
+    // 4. Genuine 404 or empty tree listing maps to NotFound.
+    for not_found_mode in [3, 4] {
+        tree_mode.store(not_found_mode, Ordering::SeqCst);
+        let err_missing = tool
+            .execute(
+                mock_invocation(
+                    "gitlab",
+                    json!({ "op": "file_get", "project": "team/app", "path": "missing_dir" }),
+                ),
+                mock_ctx(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err_missing, SdkError::NotFound(_)),
+            "{err_missing:?}"
+        );
+    }
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn invalid_argument_errors_scrub_secrets_host_matching_prevents_port_confusion_and_refs_require_clean_https()
+ {
+    // 1. Credential scrubbing on InvalidArgument across parsers, origins, tools, and SdkError::from.
+    let github_secret = "ghp_LeakedSecretToken123456";
+    let gitlab_secret = "glpat-LeakedSecretToken123456";
+
+    let github_ref_err = GitHubRepoRef::parse(github_secret).unwrap_err();
+    assert!(
+        !github_ref_err.to_string().contains(github_secret),
+        "{github_ref_err}"
+    );
+
+    let github_url_err =
+        GitHubRepoRef::parse("https://alice:supersecretpass@github.com/a/b/c").unwrap_err();
+    assert!(
+        !github_url_err.to_string().contains("supersecretpass"),
+        "{github_url_err}"
+    );
+
+    let gitlab_ref_err = GitLabProjectRef::parse(gitlab_secret).unwrap_err();
+    assert!(
+        !gitlab_ref_err.to_string().contains(gitlab_secret),
+        "{gitlab_ref_err}"
+    );
+
+    let origin_err =
+        AllowedForgeOrigin::github_enterprise(&format!("not-a-url-{github_secret}"), None)
+            .unwrap_err();
+    assert!(
+        !origin_err.to_string().contains(github_secret),
+        "{origin_err}"
+    );
+
+    let sdk_converted = SdkError::from(ForgeError::InvalidArgument(format!(
+        "raw token {github_secret} and {gitlab_secret}"
+    )));
+    let sdk_msg = sdk_converted.to_string();
+    assert!(!sdk_msg.contains(github_secret), "{sdk_msg}");
+    assert!(!sdk_msg.contains(gitlab_secret), "{sdk_msg}");
+
+    let github_config = GitHubConfig::default();
+    let github_tool = GitHubTool::new(
+        Arc::new(ForgeTransport::unauthenticated(
+            github_config.origin_policy.clone(),
+        )),
+        github_config,
+    );
+    let github_cap_err = github_tool
+        .invocation_capabilities(&json!({ "op": github_secret }))
+        .unwrap_err();
+    assert!(
+        !github_cap_err.to_string().contains(github_secret),
+        "{github_cap_err}"
+    );
+    let github_exec_err = github_tool
+        .execute(
+            mock_invocation("github", json!({ "op": github_secret })),
+            mock_ctx(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        !github_exec_err.to_string().contains(github_secret),
+        "{github_exec_err}"
+    );
+
+    let gitlab_config = GitLabConfig::default();
+    let gitlab_tool = GitLabTool::new(
+        Arc::new(ForgeTransport::unauthenticated(
+            gitlab_config.origin_policy.clone(),
+        )),
+        gitlab_config,
+    );
+    let gitlab_cap_err = gitlab_tool
+        .invocation_capabilities(&json!({ "op": gitlab_secret }))
+        .unwrap_err();
+    assert!(
+        !gitlab_cap_err.to_string().contains(gitlab_secret),
+        "{gitlab_cap_err}"
+    );
+    let gitlab_exec_err = gitlab_tool
+        .execute(
+            mock_invocation("gitlab", json!({ "op": gitlab_secret })),
+            mock_ctx(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        !gitlab_exec_err.to_string().contains(gitlab_secret),
+        "{gitlab_exec_err}"
+    );
+
+    // 2. Non-default port origins do not match bare host tokens (preventing port confusion).
+    let alt_port =
+        AllowedForgeOrigin::github_enterprise("https://ghe.corp.example:8443", None).unwrap();
+    let default_port =
+        AllowedForgeOrigin::github_enterprise("https://ghe.corp.example", None).unwrap();
+    assert!(alt_port.matches_host_token("ghe.corp.example:8443"));
+    assert!(!alt_port.matches_host_token("ghe.corp.example"));
+    assert!(!alt_port.matches_host_token("ghe.corp.example:443"));
+    assert!(default_port.matches_host_token("ghe.corp.example"));
+    assert!(default_port.matches_host_token("ghe.corp.example:443"));
+    assert!(!default_port.matches_host_token("ghe.corp.example:8443"));
+
+    let multi_port_policy = ForgeOriginPolicy::github_default(None)
+        .with_allowed_origin(alt_port)
+        .with_allowed_origin(default_port);
+    assert_eq!(
+        multi_port_policy
+            .resolve_host(Some("ghe.corp.example"))
+            .unwrap()
+            .canonical_origin(),
+        "https://ghe.corp.example:443"
+    );
+    assert_eq!(
+        multi_port_policy
+            .resolve_host(Some("ghe.corp.example:8443"))
+            .unwrap()
+            .canonical_origin(),
+        "https://ghe.corp.example:8443"
+    );
+
+    let alt_only_policy = ForgeOriginPolicy::github_default(None).with_allowed_origin(
+        AllowedForgeOrigin::github_enterprise("https://ghe.corp.example:8443", None).unwrap(),
+    );
+    assert!(matches!(
+        alt_only_policy
+            .resolve_host(Some("ghe.corp.example"))
+            .unwrap_err(),
+        ForgeError::OriginDenied {
+            kind: ForgeHostViolationKind::OriginNotAllowed,
+            ..
+        }
+    ));
+
+    // 3. GitHubRepoRef::parse and GitLabProjectRef::parse reject non-https schemes and query/fragment.
+    for bad_gh in [
+        "file:///etc/passwd",
+        "http://github.com/acme/widget",
+        "ftp://github.com/acme/widget",
+        "https://github.com/acme/widget?token=secret123",
+        "https://github.com/acme/widget#readme",
+        "https://github.com:0/acme/widget",
+    ] {
+        assert!(
+            GitHubRepoRef::parse(bad_gh).is_err(),
+            "expected GitHubRepoRef::parse to reject `{bad_gh}`"
+        );
+    }
+    let clean_github =
+        GitHubRepoRef::parse("https://ghe.corp.example:8443/acme/widget.git").unwrap();
+    assert_eq!(clean_github.host(), Some("ghe.corp.example:8443"));
+    assert_eq!(clean_github.slug(), "acme/widget");
+
+    for bad_gl in [
+        "file:///group/project",
+        "http://gitlab.com/group/project",
+        "ftp://gitlab.com/group/project",
+        "https://gitlab.com/group/project?private_token=glpat-secret1234",
+        "https://gitlab.com/group/project#section",
+        "https://gitlab.com:0/group/project",
+    ] {
+        assert!(
+            GitLabProjectRef::parse(bad_gl).is_err(),
+            "expected GitLabProjectRef::parse to reject `{bad_gl}`"
+        );
+    }
+    let clean_gitlab =
+        GitLabProjectRef::parse("https://gitlab.corp.example:8443/group/sub/app.git").unwrap();
+    assert_eq!(clean_gitlab.host(), Some("gitlab.corp.example:8443"));
+    assert_eq!(clean_gitlab.project_path(), "group/sub/app");
+}
+
+#[tokio::test]
+async fn pagination_stops_without_wasted_page_and_honors_github_ci_link_headers() {
+    // 1. GitHub issue_list, ci_runs, and ci_run_get stop cleanly on page 1 when `limit == per_page`.
+    let (github_url, github_log, github_server) = spawn_mock_server(Arc::new(|req| {
+        match req.target.as_str() {
+            path if path.starts_with("/repos/acme/exact/issues?") => MockReply::json(
+                "200 OK",
+                &json!([
+                    { "number": 1, "title": "One", "state": "open" },
+                    { "number": 2, "title": "Two", "state": "open" }
+                ]),
+            )
+            .with_header(
+                "Link",
+                "<https://api.github.com/repos/acme/exact/issues?page=2>; rel=\"next\"",
+            ),
+            path if path.starts_with("/repos/acme/exact/actions/runs?") => MockReply::json(
+                "200 OK",
+                &json!({
+                    "total_count": 10,
+                    "workflow_runs": [
+                        { "id": 101, "name": "CI", "status": "completed", "conclusion": "success" },
+                        { "id": 102, "name": "CI", "status": "completed", "conclusion": "success" }
+                    ]
+                }),
+            )
+            .with_header(
+                "Link",
+                "<https://api.github.com/repos/acme/exact/actions/runs?page=2>; rel=\"next\"",
+            ),
+            path if path.starts_with("/repos/acme/lastpage/actions/runs?") => MockReply::json(
+                "200 OK",
+                &json!({
+                    "total_count": 2,
+                    "workflow_runs": [
+                        { "id": 201, "name": "CI", "status": "completed", "conclusion": "success" },
+                        { "id": 202, "name": "CI", "status": "completed", "conclusion": "success" }
+                    ]
+                }),
+            )
+            .with_header(
+                "Link",
+                "<https://api.github.com/repos/acme/lastpage/actions/runs?page=1>; rel=\"first\"",
+            ),
+            "/repos/acme/exact/actions/runs/101" => MockReply::json(
+                "200 OK",
+                &json!({ "id": 101, "name": "CI", "status": "completed", "conclusion": "success" }),
+            ),
+            path if path.starts_with("/repos/acme/exact/actions/runs/101/jobs?") => MockReply::json(
+                "200 OK",
+                &json!({
+                    "total_count": 10,
+                    "jobs": [
+                        { "id": 1, "name": "build", "status": "completed", "conclusion": "success" },
+                        { "id": 2, "name": "test", "status": "completed", "conclusion": "success" }
+                    ]
+                }),
+            )
+            .with_header(
+                "Link",
+                "<https://api.github.com/repos/acme/exact/actions/runs/101/jobs?page=2>; rel=\"next\"",
+            ),
+            "/repos/acme/lastpage/actions/runs/201" => MockReply::json(
+                "200 OK",
+                &json!({ "id": 201, "name": "CI", "status": "completed", "conclusion": "success" }),
+            ),
+            path if path.starts_with("/repos/acme/lastpage/actions/runs/201/jobs?") => {
+                MockReply::json(
+                    "200 OK",
+                    &json!({
+                        "total_count": 2,
+                        "jobs": [
+                            { "id": 1, "name": "build", "status": "completed", "conclusion": "success" },
+                            { "id": 2, "name": "test", "status": "completed", "conclusion": "success" }
+                        ]
+                    }),
+                )
+                .with_header(
+                    "Link",
+                    "<https://api.github.com/repos/acme/lastpage/actions/runs/201/jobs?page=1>; rel=\"first\"",
+                )
+            }
+            other => MockReply::json("404 Not Found", &json!({ "unexpected": other })),
+        }
+    }))
+    .await;
+
+    let github_origin = AllowedForgeOrigin::for_local_test(&github_url, "", None).unwrap();
+    let github_config = GitHubConfig::new(ForgeOriginPolicy::new(github_origin))
+        .with_pagination(PaginationLimits::new(2, 5, 50));
+    let github_tool = GitHubTool::new(
+        Arc::new(ForgeTransport::unauthenticated(
+            github_config.origin_policy.clone(),
+        )),
+        github_config,
+    );
+
+    // GitHub issue_list with limit=2 fetches exactly 1 page (no wasted page 2).
+    let github_issues = github_tool
+        .execute(
+            mock_invocation(
+                "github",
+                json!({ "op": "issue_list", "repo": "acme/exact", "limit": 2, "max_pages": 5 }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(github_issues.details_json["pagination"]["pages_fetched"], 1);
+    assert_eq!(
+        github_issues.details_json["pagination"]["items_returned"],
+        2
+    );
+    assert_eq!(github_issues.details_json["pagination"]["has_more"], true);
+    assert_eq!(github_issues.details_json["pagination"]["truncated"], true);
+    assert_eq!(github_log.lock().unwrap().len(), 1);
+
+    // GitHub ci_runs with limit=2 fetches exactly 1 page.
+    github_log.lock().unwrap().clear();
+    let runs_exact = github_tool
+        .execute(
+            mock_invocation(
+                "github",
+                json!({ "op": "ci_runs", "repo": "acme/exact", "limit": 2, "max_pages": 5 }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(runs_exact.details_json["pagination"]["pages_fetched"], 1);
+    assert_eq!(runs_exact.details_json["pagination"]["items_returned"], 2);
+    assert_eq!(runs_exact.details_json["pagination"]["has_more"], true);
+    assert_eq!(runs_exact.details_json["pagination"]["truncated"], true);
+    assert_eq!(github_log.lock().unwrap().len(), 1);
+
+    // GitHub ci_runs honors a Link header without rel="next" even when the page is full.
+    github_log.lock().unwrap().clear();
+    let runs_final_page = github_tool
+        .execute(
+            mock_invocation(
+                "github",
+                json!({ "op": "ci_runs", "repo": "acme/lastpage", "limit": 10, "max_pages": 5 }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        runs_final_page.details_json["pagination"]["pages_fetched"],
+        1
+    );
+    assert_eq!(
+        runs_final_page.details_json["pagination"]["items_returned"],
+        2
+    );
+    assert_eq!(
+        runs_final_page.details_json["pagination"]["has_more"],
+        false
+    );
+    assert_eq!(
+        runs_final_page.details_json["pagination"]["truncated"],
+        false
+    );
+    assert_eq!(github_log.lock().unwrap().len(), 1);
+
+    // GitHub ci_run_get with limit=2 fetches run + exactly 1 jobs page (2 requests total).
+    github_log.lock().unwrap().clear();
+    let jobs_exact = github_tool
+        .execute(
+            mock_invocation(
+                "github",
+                json!({ "op": "ci_run_get", "repo": "acme/exact", "run_id": 101, "limit": 2, "max_pages": 5 }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        jobs_exact.details_json["jobs_pagination"]["pages_fetched"],
+        1
+    );
+    assert_eq!(
+        jobs_exact.details_json["jobs_pagination"]["items_returned"],
+        2
+    );
+    assert_eq!(jobs_exact.details_json["jobs_pagination"]["has_more"], true);
+    assert_eq!(
+        jobs_exact.details_json["jobs_pagination"]["truncated"],
+        true
+    );
+    assert_eq!(github_log.lock().unwrap().len(), 2);
+
+    // GitHub ci_run_get honors a Link header without rel="next" even when jobs page is full.
+    github_log.lock().unwrap().clear();
+    let jobs_final_page = github_tool
+        .execute(
+            mock_invocation(
+                "github",
+                json!({ "op": "ci_run_get", "repo": "acme/lastpage", "run_id": 201, "limit": 10, "max_pages": 5 }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        jobs_final_page.details_json["jobs_pagination"]["pages_fetched"],
+        1
+    );
+    assert_eq!(
+        jobs_final_page.details_json["jobs_pagination"]["items_returned"],
+        2
+    );
+    assert_eq!(
+        jobs_final_page.details_json["jobs_pagination"]["has_more"],
+        false
+    );
+    assert_eq!(
+        jobs_final_page.details_json["jobs_pagination"]["truncated"],
+        false
+    );
+    assert_eq!(github_log.lock().unwrap().len(), 2);
+
+    // 2. GitLab issue_list with limit=2 stops cleanly on page 1 without fetching a wasted page 2.
+    let (gitlab_url, gitlab_log, gitlab_server) = spawn_mock_server(Arc::new(|req| {
+        if req
+            .target
+            .starts_with("/api/v4/projects/team%2Fexact/issues?")
+        {
+            return MockReply::json(
+                "200 OK",
+                &json!([
+                    { "iid": 1, "title": "GL One", "state": "opened" },
+                    { "iid": 2, "title": "GL Two", "state": "opened" }
+                ]),
+            )
+            .with_header("x-next-page", "2");
+        }
+        MockReply::json("404 Not Found", &json!({ "unexpected": req.target }))
+    }))
+    .await;
+
+    let gitlab_origin = AllowedForgeOrigin::for_local_test(&gitlab_url, "/api/v4", None).unwrap();
+    let gitlab_config = GitLabConfig::new(ForgeOriginPolicy::new(gitlab_origin))
+        .with_pagination(PaginationLimits::new(30, 5, 50));
+    let gitlab_tool = GitLabTool::new(
+        Arc::new(ForgeTransport::unauthenticated(
+            gitlab_config.origin_policy.clone(),
+        )),
+        gitlab_config,
+    );
+
+    let gitlab_issues = gitlab_tool
+        .execute(
+            mock_invocation(
+                "gitlab",
+                json!({ "op": "issue_list", "project": "team/exact", "limit": 2, "max_pages": 5 }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(gitlab_issues.details_json["pagination"]["pages_fetched"], 1);
+    assert_eq!(
+        gitlab_issues.details_json["pagination"]["items_returned"],
+        2
+    );
+    assert_eq!(gitlab_issues.details_json["pagination"]["has_more"], true);
+    assert_eq!(gitlab_issues.details_json["pagination"]["truncated"], true);
+    assert_eq!(gitlab_log.lock().unwrap().len(), 1);
+
+    github_server.abort();
+    gitlab_server.abort();
 }

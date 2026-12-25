@@ -111,7 +111,7 @@ pub(crate) async fn execute_file_get(
     let (raw_value, _) = call.get_json::<Value>(&api_path, &query).await?;
     if raw_value.is_array() {
         if line_range.is_some() {
-            return Err(ForgeError::InvalidArgument(format!(
+            return Err(ForgeError::invalid_argument(format!(
                 "line range is not supported for directory `{}`",
                 if file_path.is_empty() {
                     "/"
@@ -180,7 +180,7 @@ pub(crate) async fn execute_file_get(
     })?;
     let kind = entry.entry_type.as_deref().unwrap_or("file");
     if kind != "file" {
-        return Err(ForgeError::InvalidArgument(format!(
+        return Err(ForgeError::invalid_argument(format!(
             "GitHub path `{file_path}` has unsupported entry type `{kind}`"
         )));
     }
