@@ -1,5 +1,5 @@
 //! `oms-tool-forge` — Opt-in structured brokered GitHub (`github`) and GitLab (`gitlab`) forge
-//! tools for OMS v2 (`P1-22`, RFC-0001 §4.3, §4.4 Slot 3, R19, B5).
+//! tools for OMS v2 (RFC-0001 §4.3, §4.4 Slot 3, R19, B5).
 //!
 //! # Security Guarantees
 //! - `#![forbid(unsafe_code)]` (`CS-15`, `CS-64`).
@@ -120,9 +120,9 @@ mod manifest_tests {
         manifest.check_host_compatibility().unwrap();
         assert_eq!(manifest.module_id.as_str(), MODULE_ID);
         assert_eq!(manifest.publisher_id.as_str(), PUBLISHER_ID);
-        assert_eq!(manifest.trust_class, TrustClass::ConfinedNative);
-        assert_eq!(manifest.transport, ModuleTransport::NativeRpcStdio);
-        assert!(manifest.entrypoint.is_some());
+        assert_eq!(manifest.trust_class, TrustClass::TrustedStatic);
+        assert_eq!(manifest.transport, ModuleTransport::StaticRust);
+        assert!(manifest.entrypoint.is_none());
 
         let limits = WireLimits::default();
         let info = handshake_info(&limits);

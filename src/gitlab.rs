@@ -1,4 +1,4 @@
-//! Structured `gitlab` tool implementing [`oms_sdk::Tool`] (`P1-22`, `R19`).
+//! Structured `gitlab` tool implementing [`oms_sdk::Tool`] (`R19`).
 
 mod api;
 mod ci;
@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use self::api::GitLabCallContext;
 use crate::{
     error::{ForgeError, scrub_forge_error_message},
-    format::truncate_output_with_limits,
+    format::{bound_details_json, truncate_output_with_limits},
     github::DEFAULT_FORGE_USER_AGENT,
     origin::{AllowedForgeOrigin, ForgeOriginPolicy},
     transport::ForgeTransport,
@@ -267,7 +267,7 @@ pub(crate) struct GitLabInput {
     pub(crate) max_bytes: Option<usize>,
 }
 
-/// Structured GitLab forge tool (`gitlab`) implementing [`oms_sdk::Tool`] (`P1-22`, `R19`).
+/// Structured GitLab forge tool (`gitlab`) implementing [`oms_sdk::Tool`] (`R19`).
 #[derive(Debug, Clone)]
 pub struct GitLabTool {
     transport: Arc<ForgeTransport>,
@@ -492,6 +492,7 @@ impl Tool for GitLabTool {
                 obj.insert("output_truncation".to_owned(), trunc_val);
             }
         }
+        bound_details_json(&mut details, effective_max_bytes);
 
         ctx.progress
             .emit(

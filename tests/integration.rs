@@ -386,7 +386,7 @@ async fn github_issue_lifecycle_lists_gets_creates_comments_and_closes_with_brok
                     "op": "issue_create",
                     "repo": "acme/widget",
                     "title": "Add forge tools",
-                    "body": "Track P1-22",
+                    "body": "Track structured forge tools",
                     "labels": ["enhancement"]
                 }),
             ),
@@ -3992,4 +3992,206 @@ async fn gitlab_ci_job_log_preserves_remaining_log_lines_after_escape_and_multib
     assert!(!text.contains('\x1b'), "{text}");
 
     server.abort();
+}
+
+#[tokio::test]
+async fn github_pr_get_and_gitlab_commit_get_bound_details_json_to_output_byte_limit() {
+    let huge_patch = format!("@@ -1,1 +1,1 @@\n+{}\n", "p".repeat(40_000));
+    let github_patch = huge_patch.clone();
+    let (github_url, _github_log, github_server) = spawn_mock_server(Arc::new(move |req| {
+        match (req.method.as_str(), req.target.as_str()) {
+            ("GET", "/repos/acme/huge/pulls/12") => MockReply::json(
+                "200 OK",
+                &json!({
+                    "number": 12,
+                    "title": "Large pull request",
+                    "state": "open",
+                    "body": "b".repeat(8_000),
+                    "user": { "login": "alice" },
+                    "head": { "ref": "feat/huge", "sha": "abcdef123456" },
+                    "base": { "ref": "main" }
+                }),
+            ),
+            ("GET", path) if path.starts_with("/repos/acme/huge/pulls/12/files") => {
+                let items: Vec<Value> = (0..6)
+                    .map(|idx| {
+                        json!({
+                            "filename": format!("src/file_{idx}.rs"),
+                            "status": "modified",
+                            "additions": 100,
+                            "deletions": 50,
+                            "patch": github_patch
+                        })
+                    })
+                    .collect();
+                MockReply::json("200 OK", &Value::Array(items))
+            }
+            ("GET", path) if path.starts_with("/repos/acme/huge/pulls/12/reviews") => {
+                MockReply::json(
+                    "200 OK",
+                    &json!([{ "id": 1, "state": "COMMENTED", "body": "r".repeat(12_000) }]),
+                )
+            }
+            ("GET", path) if path.starts_with("/repos/acme/huge/issues/12/comments") => {
+                MockReply::json(
+                    "200 OK",
+                    &json!([{ "id": 2, "body": "c".repeat(12_000), "user": { "login": "bob" } }]),
+                )
+            }
+            ("GET", path) if path.starts_with("/repos/acme/huge/pulls/12/comments") => {
+                MockReply::json(
+                    "200 OK",
+                    &json!([{ "id": 3, "path": "src/file_0.rs", "line": 1, "body": "d".repeat(12_000) }]),
+                )
+            }
+            other => MockReply::json("404 Not Found", &json!({ "unexpected": format!("{other:?}") })),
+        }
+    }))
+    .await;
+
+    let github_origin = AllowedForgeOrigin::for_local_test(&github_url, "", None).unwrap();
+    let github_config = GitHubConfig::new(ForgeOriginPolicy::new(github_origin))
+        .with_truncation(TruncationLimits::default().with_max_output_bytes(4_096));
+    let github_tool = GitHubTool::new(
+        Arc::new(ForgeTransport::unauthenticated(
+            github_config.origin_policy.clone(),
+        )),
+        github_config,
+    );
+
+    // Caller `max_bytes` lower than configured cap bounds BOTH text and `details_json`.
+    let github_out = github_tool
+        .execute(
+            mock_invocation(
+                "github",
+                json!({
+                    "op": "pr_get",
+                    "repo": "acme/huge",
+                    "pr_number": 12,
+                    "max_bytes": 2_048
+                }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(output_text(&github_out).len() <= 2_048);
+    let github_details_bytes = serde_json::to_vec(&github_out.details_json).unwrap().len();
+    assert!(
+        github_details_bytes <= 2_048,
+        "github pr_get details_json exceeded max_bytes (2048): {github_details_bytes}"
+    );
+    assert_eq!(github_out.details_json["details_truncated"], true);
+    assert!(
+        github_out.details_json["details_original_bytes"]
+            .as_u64()
+            .unwrap()
+            > 200_000
+    );
+    assert_eq!(github_out.details_json["op"], "pr_get");
+    assert_eq!(github_out.details_json["forge"], "github");
+    assert_eq!(github_out.details_json["repo"], "acme/huge");
+    assert!(github_out.details_json["files_pagination"].is_object());
+    assert!(github_out.details_json["output_truncation"].is_object());
+
+    // Configured `max_output_bytes` ceiling also bounds `details_json` when caller omits `max_bytes`.
+    let github_default_out = github_tool
+        .execute(
+            mock_invocation(
+                "github",
+                json!({ "op": "pr_get", "repo": "acme/huge", "pr_number": 12 }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(output_text(&github_default_out).len() <= 4_096);
+    assert!(
+        serde_json::to_vec(&github_default_out.details_json)
+            .unwrap()
+            .len()
+            <= 4_096
+    );
+    assert_eq!(github_default_out.details_json["details_truncated"], true);
+
+    // GitLab `commit_get` (`include_diff: true`) must also bound `details_json["diffs"]`.
+    let gitlab_diff = huge_patch;
+    let (gitlab_url, _gitlab_log, gitlab_server) = spawn_mock_server(Arc::new(move |req| {
+        let proj = "/api/v4/projects/team%2Fhuge";
+        match req.target.as_str() {
+            path if path.starts_with(&format!("{proj}/repository/commits/deadbeef?")) => {
+                MockReply::json(
+                    "200 OK",
+                    &json!({
+                        "id": "deadbeef0123456789",
+                        "short_id": "deadbeef",
+                        "title": "Large commit",
+                        "message": "Large commit body",
+                        "author_name": "Alice"
+                    }),
+                )
+            }
+            path if path.starts_with(&format!("{proj}/repository/commits/deadbeef/diff")) => {
+                let items: Vec<Value> = (0..5)
+                    .map(|idx| {
+                        json!({
+                            "old_path": format!("src/mod_{idx}.rs"),
+                            "new_path": format!("src/mod_{idx}.rs"),
+                            "diff": gitlab_diff
+                        })
+                    })
+                    .collect();
+                MockReply::json("200 OK", &Value::Array(items))
+            }
+            other => MockReply::json("404 Not Found", &json!({ "unexpected": other })),
+        }
+    }))
+    .await;
+
+    let gitlab_origin = AllowedForgeOrigin::for_local_test(&gitlab_url, "/api/v4", None).unwrap();
+    let gitlab_config = GitLabConfig::new(ForgeOriginPolicy::new(gitlab_origin))
+        .with_truncation(TruncationLimits::default().with_max_output_bytes(4_096));
+    let gitlab_tool = GitLabTool::new(
+        Arc::new(ForgeTransport::unauthenticated(
+            gitlab_config.origin_policy.clone(),
+        )),
+        gitlab_config,
+    );
+
+    let gitlab_out = gitlab_tool
+        .execute(
+            mock_invocation(
+                "gitlab",
+                json!({
+                    "op": "commit_get",
+                    "project": "team/huge",
+                    "ref": "deadbeef",
+                    "include_diff": true,
+                    "max_bytes": 2_048
+                }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(output_text(&gitlab_out).len() <= 2_048);
+    let gitlab_details_bytes = serde_json::to_vec(&gitlab_out.details_json).unwrap().len();
+    assert!(
+        gitlab_details_bytes <= 2_048,
+        "gitlab commit_get details_json exceeded max_bytes (2048): {gitlab_details_bytes}"
+    );
+    assert_eq!(gitlab_out.details_json["details_truncated"], true);
+    assert!(
+        gitlab_out.details_json["details_original_bytes"]
+            .as_u64()
+            .unwrap()
+            > 150_000
+    );
+    assert_eq!(gitlab_out.details_json["op"], "commit_get");
+    assert_eq!(gitlab_out.details_json["forge"], "gitlab");
+    assert_eq!(gitlab_out.details_json["project"], "team/huge");
+    assert!(gitlab_out.details_json["output_truncation"].is_object());
+
+    github_server.abort();
+    gitlab_server.abort();
 }

@@ -1,9 +1,12 @@
 //! Shared formatting, bounded truncation, Base64 file decoding, line-range slicing,
 //! unified diff parsing, and ANSI stripping helpers (`CS-37`).
 
+mod details_budget;
+
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 
+pub(crate) use self::details_budget::bound_details_json;
 use crate::{
     error::ForgeError,
     types::{LineRange, OutputTruncationMeta, TruncationLimits},

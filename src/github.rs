@@ -1,4 +1,4 @@
-//! Structured `github` tool implementing [`oms_sdk::Tool`] (`P1-22`, `R19`).
+//! Structured `github` tool implementing [`oms_sdk::Tool`] (`R19`).
 
 mod api;
 mod ci;
@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use self::api::{DEFAULT_GITHUB_API_VERSION, GitHubCallContext};
 use crate::{
     error::{ForgeError, scrub_forge_error_message},
-    format::truncate_output_with_limits,
+    format::{bound_details_json, truncate_output_with_limits},
     origin::{AllowedForgeOrigin, ForgeOriginPolicy},
     transport::ForgeTransport,
     types::{
@@ -267,7 +267,7 @@ pub(crate) struct GitHubInput {
     pub(crate) max_bytes: Option<usize>,
 }
 
-/// Structured GitHub forge tool (`github`) implementing [`oms_sdk::Tool`] (`P1-22`, `R19`).
+/// Structured GitHub forge tool (`github`) implementing [`oms_sdk::Tool`] (`R19`).
 #[derive(Debug, Clone)]
 pub struct GitHubTool {
     transport: Arc<ForgeTransport>,
@@ -486,6 +486,7 @@ impl Tool for GitHubTool {
                 obj.insert("output_truncation".to_owned(), trunc_val);
             }
         }
+        bound_details_json(&mut details, effective_max_bytes);
 
         ctx.progress
             .emit(
