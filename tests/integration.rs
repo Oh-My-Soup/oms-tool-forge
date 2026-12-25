@@ -319,7 +319,8 @@ async fn github_issue_lifecycle_lists_gets_creates_comments_and_closes_with_brok
     let broker = Arc::new(
         ScopedHttpCredentialBroker::new(LiveEpochFence::initial())
             .unwrap()
-            .with_redactor(StreamingLiteralRedactor::with_default_limit(Vec::new()).unwrap()),
+            .with_redactor(StreamingLiteralRedactor::with_default_limit(Vec::new()).unwrap())
+            .unwrap(),
     );
     let handle = SecretHandleId::new("gh-main-token").unwrap();
     broker
@@ -1073,7 +1074,8 @@ async fn gitlab_issue_lifecycle_encodes_nested_group_paths_and_injects_private_t
     let broker = Arc::new(
         ScopedHttpCredentialBroker::new(LiveEpochFence::initial())
             .unwrap()
-            .with_redactor(StreamingLiteralRedactor::with_default_limit(Vec::new()).unwrap()),
+            .with_redactor(StreamingLiteralRedactor::with_default_limit(Vec::new()).unwrap())
+            .unwrap(),
     );
     let handle = SecretHandleId::new("gl-main-token").unwrap();
     broker
@@ -1641,7 +1643,8 @@ async fn upstream_error_redaction_and_argument_schema_prevent_raw_token_exposure
     let broker = Arc::new(
         ScopedHttpCredentialBroker::new(LiveEpochFence::initial())
             .unwrap()
-            .with_redactor(StreamingLiteralRedactor::with_default_limit(Vec::new()).unwrap()),
+            .with_redactor(StreamingLiteralRedactor::with_default_limit(Vec::new()).unwrap())
+            .unwrap(),
     );
     let handle = SecretHandleId::new("gh-redact").unwrap();
     broker

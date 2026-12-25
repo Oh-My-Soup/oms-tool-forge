@@ -666,7 +666,7 @@ fn classify_broker_reply(
         )));
     }
 
-    match classify_http_response(resp.status, &resp.headers, now_unix_ms, policy) {
+    match classify_http_response(resp.status, &resp.headers, now_unix_ms) {
         RetryableHttpOutcome::Success => PreDeltaAttemptOutcome::Completed(ForgeResponse {
             status: resp.status,
             headers: resp.headers,
@@ -677,6 +677,7 @@ fn classify_broker_reply(
             status,
             retry_after,
         } => {
+            let retry_after = retry_after.map(|dur| dur.min(policy.max_delay()));
             let retry_after_ms = retry_after.and_then(|dur| u64::try_from(dur.as_millis()).ok());
             let excerpt = scrub_forge_body_excerpt(&resp.body);
             PreDeltaAttemptOutcome::RetryableError {
