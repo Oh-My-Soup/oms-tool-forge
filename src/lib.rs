@@ -10,10 +10,13 @@
 //!   [`oms_sdk::HttpCredentialBroker`].
 //! - **Strict Redirect Denial (`RedirectPolicy::DenyAll`)**: All outbound requests use `reqwest`
 //!   (`rustls-tls`) with `Policy::none()`, `no_proxy()`, and `RedirectPolicy::DenyAll`.
-//! - **Fail-Closed Origin Allowlist & SSRF Guard**: Supports `github.com`, `gitlab.com`, and
-//!   explicitly allowlisted custom GitHub Enterprise / self-hosted GitLab origins while blocking
-//!   unallowlisted hosts, URL userinfo, path traversal, cloud metadata, loopback, multicast,
-//!   unspecified, reserved ranges, and IPv4-mapped IPv6 bypasses.
+//! - **Fail-Closed Origin Allowlist, Pinned DNS & SSRF Guard**: Supports `github.com`,
+//!   `gitlab.com`, and explicitly allowlisted custom GitHub Enterprise / self-hosted GitLab origins
+//!   while blocking unallowlisted hosts, URL userinfo, path traversal, cloud metadata, loopback,
+//!   multicast, unspecified, reserved ranges, and IPv4-mapped IPv6 bypasses. Every request is
+//!   dispatched through [`oms_sdk::HttpCredentialBroker::execute_http_pinned`] with the validated
+//!   socket addresses (failing closed if pinning is unavailable) to block post-validation DNS
+//!   rebinding.
 //! - **Replay-Safe Bounded Retries (`R9`, `R13`)**: Idempotent `GET`/`HEAD` requests retry
 //!   transient HTTP errors through [`oms_provider_support::retry`]; mutating `POST`/`PUT`/`PATCH`
 //!   requests never auto-retry.

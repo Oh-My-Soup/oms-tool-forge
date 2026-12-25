@@ -2,7 +2,10 @@
 //! `oms-provider-support::retry`, `reqwest` with `rustls-tls`).
 //!
 //! Security & reliability guarantees:
-//! - Every outbound URL is validated fail-closed through [`ForgeOriginPolicy`] before every attempt.
+//! - Every outbound URL is validated fail-closed through [`ForgeOriginPolicy`] before every attempt
+//!   and dispatched strictly through [`HttpCredentialBroker::execute_http_pinned`] with the
+//!   validated [`ValidatedForgeTarget::pinned_addrs`] (failing closed if pinning is unavailable or
+//!   `pinned_addrs` is empty, preventing post-validation DNS rebinding).
 //! - Caller-supplied credential headers (`authorization`, `private-token`, `cookie`, etc.) are
 //!   rejected fail-closed so secrets enter ONLY through [`oms_sdk::HttpCredentialBroker`] /
 //!   [`oms_security_runtime::ScopedHttpCredentialBroker`].
@@ -31,10 +34,10 @@ use url::Url;
 
 use crate::{
     error::{
-        ForgeError, is_sensitive_header_name, redact_header_map_for_debug,
+        ForgeError, ForgeHostViolationKind, is_sensitive_header_name, redact_header_map_for_debug,
         scrub_forge_body_excerpt, scrub_forge_error_message, scrub_url_for_display,
     },
-    origin::ForgeOriginPolicy,
+    origin::{ForgeOriginPolicy, ValidatedForgeTarget},
     types::{
         DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_REQUEST_TIMEOUT_MS, ForgeFencingEpochs, ForgeKind,
         HARD_MAX_REQUEST_TIMEOUT_MS, HARD_MAX_RESPONSE_BYTES, SecretBinding,
@@ -221,12 +224,9 @@ impl ReqwestKeylessBroker {
     pub const fn max_response_bytes(&self) -> usize {
         self.max_response_bytes
     }
-}
 
-#[async_trait]
-impl HttpCredentialBroker for ReqwestKeylessBroker {
-    async fn execute_http(&self, req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
-        if let Some(handle) = req.secret_handle {
+    fn validate_keyless_request(req: &HttpBrokerRequest) -> Result<(), SdkError> {
+        if let Some(handle) = &req.secret_handle {
             return Err(SdkError::CapabilityDenied(format!(
                 "credential broker required to inject secret handle `{handle}`"
             )));
@@ -236,17 +236,27 @@ impl HttpCredentialBroker for ReqwestKeylessBroker {
                 "forge transport permits only RedirectPolicy::DenyAll".to_owned(),
             ));
         }
+        Ok(())
+    }
 
-        let parsed_url = Url::parse(&req.url).map_err(|error| {
+    fn parse_request_url(raw_url: &str) -> Result<Url, SdkError> {
+        Url::parse(raw_url).map_err(|error| {
             SdkError::InvalidArgument(scrub_forge_error_message(&format!(
                 "invalid forge request URL: {error}"
             )))
-        })?;
-        let validated = self
-            .origin_policy
-            .validate_and_resolve(&parsed_url)
-            .await
-            .map_err(SdkError::from)?;
+        })
+    }
+
+    async fn execute_validated_pinned(
+        &self,
+        req: HttpBrokerRequest,
+        validated: ValidatedForgeTarget,
+    ) -> Result<HttpBrokerResponse, SdkError> {
+        if validated.pinned_addrs.is_empty() {
+            return Err(SdkError::InvalidArgument(
+                "execute_http_pinned requires at least one pinned socket address".to_owned(),
+            ));
+        }
 
         let method = parse_reqwest_method(&req.method)?;
         let is_head_request = method == Method::HEAD;
@@ -378,6 +388,39 @@ impl HttpCredentialBroker for ReqwestKeylessBroker {
             final_url: validated.url.to_string(),
             redirect_count: 0,
         })
+    }
+}
+
+#[async_trait]
+impl HttpCredentialBroker for ReqwestKeylessBroker {
+    async fn execute_http(&self, req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        Self::validate_keyless_request(&req)?;
+        let parsed_url = Self::parse_request_url(&req.url)?;
+        let validated = self
+            .origin_policy
+            .validate_and_resolve(&parsed_url)
+            .await
+            .map_err(SdkError::from)?;
+        self.execute_validated_pinned(req, validated).await
+    }
+
+    async fn execute_http_pinned(
+        &self,
+        req: HttpBrokerRequest,
+        pinned_addrs: &[SocketAddr],
+    ) -> Result<HttpBrokerResponse, SdkError> {
+        Self::validate_keyless_request(&req)?;
+        if pinned_addrs.is_empty() {
+            return Err(SdkError::InvalidArgument(
+                "execute_http_pinned requires at least one pinned socket address".to_owned(),
+            ));
+        }
+        let parsed_url = Self::parse_request_url(&req.url)?;
+        let validated = self
+            .origin_policy
+            .validate_with_pinned_addrs(&parsed_url, pinned_addrs)
+            .map_err(SdkError::from)?;
+        self.execute_validated_pinned(req, validated).await
     }
 }
 
@@ -519,9 +562,10 @@ impl ForgeTransport {
         self.retry_policy
     }
 
-    /// Execute one logical forge HTTP request with pre-flight origin/SSRF validation,
-    /// `RedirectPolicy::DenyAll`, brokered credential injection (`R19`), and replay-safe bounded
-    /// retries via [`oms_provider_support::retry`].
+    /// Execute one logical forge HTTP request with pre-flight origin/SSRF validation, pinned DNS
+    /// dispatch via [`HttpCredentialBroker::execute_http_pinned`] (failing closed if pinning is
+    /// unavailable or `pinned_addrs` is empty), `RedirectPolicy::DenyAll`, brokered credential
+    /// injection (`R19`), and replay-safe bounded retries via [`oms_provider_support::retry`].
     pub async fn send(
         &self,
         forge: ForgeKind,
@@ -566,6 +610,18 @@ impl ForgeTransport {
             ))
         })??;
 
+        // Fail closed if validation returned zero pinned socket addresses so we NEVER fall back
+        // to an unpinned OS DNS lookup inside `HttpCredentialBroker::execute_http`.
+        if validated.pinned_addrs.is_empty() {
+            return Err(ForgeError::origin_denied(
+                ForgeHostViolationKind::DnsResolutionFailed,
+                format!(
+                    "origin validation returned zero pinned socket addresses for `{}`",
+                    validated.host
+                ),
+            ));
+        }
+
         let effective_secret = request.secret.or(validated.secret);
         let effective_policy = if request.method.is_retry_safe() {
             self.retry_policy
@@ -578,6 +634,7 @@ impl ForgeTransport {
         let sleeper = Arc::clone(&self.sleeper);
         let max_response_bytes = self.max_response_bytes;
         let url_str = validated.url.to_string();
+        let pinned_addrs = validated.pinned_addrs;
         let method_str = request.method.as_str().to_owned();
         let retry_safe = request.method.is_retry_safe();
         let headers = request.headers;
@@ -595,6 +652,7 @@ impl ForgeTransport {
             |_attempt| {
                 let broker_handle = Arc::clone(&broker);
                 let clock_ref = Arc::clone(&clock);
+                let attempt_pinned_addrs = pinned_addrs.clone();
                 let broker_req = HttpBrokerRequest {
                     method: method_str.clone(),
                     url: url_str.clone(),
@@ -618,7 +676,7 @@ impl ForgeTransport {
                                 "forge request cancelled while awaiting broker response".to_owned(),
                             ));
                         }
-                        res = broker_handle.execute_http(broker_req) => res,
+                        res = broker_handle.execute_http_pinned(broker_req, &attempt_pinned_addrs) => res,
                     };
 
                     match reply {

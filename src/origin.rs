@@ -569,12 +569,10 @@ impl ForgeOriginPolicy {
             })
     }
 
-    /// Validate a target [`Url`] against the origin allowlist, path prefix, hostname rules, and
-    /// resolved DNS IP SSRF policy fail-closed.
-    pub async fn validate_and_resolve(
-        &self,
-        url: &Url,
-    ) -> Result<ValidatedForgeTarget, ForgeError> {
+    fn validate_url_origin<'a, 'u>(
+        &'a self,
+        url: &'u Url,
+    ) -> Result<(&'a AllowedForgeOrigin, String, String, u16, Host<&'u str>), ForgeError> {
         match url.scheme() {
             "https" | "http" => {}
             other => {
@@ -619,6 +617,84 @@ impl ForgeOriginPolicy {
         }
 
         validate_path_within_prefix(url.path(), &allowed.api_base_path)?;
+        Ok((allowed, canonical, host_norm, port, host_enum))
+    }
+
+    /// Validate a target [`Url`] against the origin allowlist, path prefix, hostname rules, and
+    /// caller-supplied pre-pinned socket addresses fail-closed without performing DNS resolution.
+    pub fn validate_with_pinned_addrs(
+        &self,
+        url: &Url,
+        pinned_addrs: &[SocketAddr],
+    ) -> Result<ValidatedForgeTarget, ForgeError> {
+        let (allowed, canonical, host_norm, port, host_enum) = self.validate_url_origin(url)?;
+        if pinned_addrs.is_empty() {
+            return Err(ForgeError::InvalidArgument(
+                "execute_http_pinned requires at least one pinned socket address".to_owned(),
+            ));
+        }
+        if pinned_addrs.len() > MAX_RESOLVED_ADDRS {
+            return Err(ForgeError::InvalidArgument(format!(
+                "pinned socket addresses count ({}) exceeds maximum of {MAX_RESOLVED_ADDRS}",
+                pinned_addrs.len()
+            )));
+        }
+        if let Host::Domain(domain) = host_enum {
+            validate_forge_hostname(domain, allowed.allow_loopback_for_tests)?;
+        }
+        for addr in pinned_addrs {
+            if addr.port() != port {
+                return Err(ForgeError::InvalidArgument(format!(
+                    "pinned socket address `{addr}` port {} does not match request URL port {port}",
+                    addr.port()
+                )));
+            }
+            match host_enum {
+                Host::Ipv4(ip4) if addr.ip() != IpAddr::V4(ip4) => {
+                    return Err(ForgeError::InvalidArgument(format!(
+                        "pinned socket address `{addr}` does not match IPv4 literal URL host `{ip4}`"
+                    )));
+                }
+                Host::Ipv6(ip6) if addr.ip() != IpAddr::V6(ip6) => {
+                    return Err(ForgeError::InvalidArgument(format!(
+                        "pinned socket address `{addr}` does not match IPv6 literal URL host `{ip6}`"
+                    )));
+                }
+                Host::Domain(_) | Host::Ipv4(_) | Host::Ipv6(_) => {}
+            }
+            validate_forge_ip(
+                addr.ip(),
+                allowed.allow_private_network,
+                allowed.allow_loopback_for_tests,
+            )?;
+            if url.scheme() == "http" && !addr.ip().is_loopback() {
+                return Err(ForgeError::origin_denied(
+                    ForgeHostViolationKind::DisallowedScheme,
+                    format!(
+                        "plaintext `http://` is permitted only for loopback IP addresses; refused `{}`",
+                        addr.ip()
+                    ),
+                ));
+            }
+        }
+
+        Ok(ValidatedForgeTarget {
+            url: url.clone(),
+            canonical_origin: canonical,
+            host: host_norm,
+            port,
+            pinned_addrs: pinned_addrs.to_vec(),
+            secret: allowed.secret.clone(),
+        })
+    }
+
+    /// Validate a target [`Url`] against the origin allowlist, path prefix, hostname rules, and
+    /// resolved DNS IP SSRF policy fail-closed.
+    pub async fn validate_and_resolve(
+        &self,
+        url: &Url,
+    ) -> Result<ValidatedForgeTarget, ForgeError> {
+        let (allowed, canonical, host_norm, port, host_enum) = self.validate_url_origin(url)?;
 
         let pinned_addrs = match host_enum {
             Host::Ipv4(addr) => {
@@ -667,6 +743,15 @@ impl ForgeOriginPolicy {
                 let bounded: Vec<SocketAddr> =
                     resolved.into_iter().take(MAX_RESOLVED_ADDRS).collect();
                 for addr in &bounded {
+                    if addr.port() != port {
+                        return Err(ForgeError::origin_denied(
+                            ForgeHostViolationKind::InvalidAuthority,
+                            format!(
+                                "DNS resolver returned socket address `{addr}` port {} that does not match target port {port}",
+                                addr.port()
+                            ),
+                        ));
+                    }
                     validate_forge_ip(
                         addr.ip(),
                         allowed.allow_private_network,

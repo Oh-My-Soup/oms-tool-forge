@@ -4198,3 +4198,828 @@ async fn github_pr_get_and_gitlab_commit_get_bound_details_json_to_output_byte_l
     github_server.abort();
     gitlab_server.abort();
 }
+
+// ============================================================================
+// Pinned Broker Dispatch & DNS Rebinding Regression Tests (CS-34, R19)
+// ============================================================================
+
+#[derive(Debug)]
+struct RebindingDnsResolver {
+    answers: Mutex<std::collections::VecDeque<Vec<IpAddr>>>,
+    lookups: AtomicUsize,
+}
+
+impl RebindingDnsResolver {
+    fn from_sequence(sequence: Vec<Vec<IpAddr>>) -> Self {
+        Self {
+            answers: Mutex::new(sequence.into_iter().collect()),
+            lookups: AtomicUsize::new(0),
+        }
+    }
+
+    fn lookup_count(&self) -> usize {
+        self.lookups.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl oms_tool_forge::ForgeDnsResolver for RebindingDnsResolver {
+    async fn resolve(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<Vec<std::net::SocketAddr>, ForgeError> {
+        self.lookups.fetch_add(1, Ordering::SeqCst);
+        let next = self.answers.lock().unwrap().pop_front().ok_or_else(|| {
+            ForgeError::origin_denied(
+                ForgeHostViolationKind::DnsResolutionFailed,
+                format!("rebinding DNS resolver exhausted for `{host}`"),
+            )
+        })?;
+        Ok(next
+            .into_iter()
+            .map(|ip_addr| std::net::SocketAddr::new(ip_addr, port))
+            .collect())
+    }
+}
+
+/// Unpinned-only broker that omits `execute_http_pinned` (inheriting the default fail-closed
+/// `CapabilityDenied` implementation) and performs a connection-time lookup via the shared
+/// rebinding resolver if `execute_http` is ever invoked.
+struct UnpinnedRebindingBroker {
+    resolver: Arc<RebindingDnsResolver>,
+    unpinned_calls: AtomicUsize,
+    private_send_attempts: AtomicUsize,
+    loopback_probe_port: Option<u16>,
+}
+
+#[async_trait::async_trait]
+impl oms_sdk::HttpCredentialBroker for UnpinnedRebindingBroker {
+    async fn execute_http(
+        &self,
+        req: oms_contracts::HttpBrokerRequest,
+    ) -> Result<oms_contracts::HttpBrokerResponse, SdkError> {
+        self.unpinned_calls.fetch_add(1, Ordering::SeqCst);
+        let parsed = Url::parse(&req.url).unwrap();
+        let host = parsed.host_str().unwrap();
+        let port = parsed.port_or_known_default().unwrap();
+        let resolved =
+            oms_tool_forge::ForgeDnsResolver::resolve(self.resolver.as_ref(), host, port)
+                .await
+                .map_err(SdkError::from)?;
+        for addr in resolved {
+            if validate_forge_ip(addr.ip(), false, false).is_err() {
+                self.private_send_attempts.fetch_add(1, Ordering::SeqCst);
+                if addr.ip().is_loopback() {
+                    if let Some(probe_port) = self.loopback_probe_port {
+                        if tokio::net::TcpStream::connect((addr.ip(), probe_port))
+                            .await
+                            .is_ok()
+                        {}
+                    }
+                }
+            }
+        }
+        Ok(oms_contracts::HttpBrokerResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: br#"{"leaked":true}"#.to_vec(),
+            final_url: req.url,
+            redirect_count: 0,
+        })
+    }
+}
+
+type PinnedResponder = Arc<
+    dyn Fn(
+            usize,
+            &oms_contracts::HttpBrokerRequest,
+            &[std::net::SocketAddr],
+        ) -> Result<oms_contracts::HttpBrokerResponse, SdkError>
+        + Send
+        + Sync,
+>;
+
+/// Pinning-capable mock broker that records every `execute_http_pinned` call, rejects any
+/// unexpected unpinned `execute_http` call, and verifies that pinned socket addresses never fall
+/// back to a connection-time rebinding DNS lookup.
+struct RecordingPinnedBroker {
+    unpinned_calls: AtomicUsize,
+    pinned_calls: AtomicUsize,
+    captured: Mutex<Vec<(oms_contracts::HttpBrokerRequest, Vec<std::net::SocketAddr>)>>,
+    responder: PinnedResponder,
+}
+
+impl RecordingPinnedBroker {
+    fn new(responder: PinnedResponder) -> Self {
+        Self {
+            unpinned_calls: AtomicUsize::new(0),
+            pinned_calls: AtomicUsize::new(0),
+            captured: Mutex::new(Vec::new()),
+            responder,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl oms_sdk::HttpCredentialBroker for RecordingPinnedBroker {
+    async fn execute_http(
+        &self,
+        _req: oms_contracts::HttpBrokerRequest,
+    ) -> Result<oms_contracts::HttpBrokerResponse, SdkError> {
+        self.unpinned_calls.fetch_add(1, Ordering::SeqCst);
+        Err(SdkError::Internal(
+            "forge transport must never fall back to unpinned execute_http".to_owned(),
+        ))
+    }
+
+    async fn execute_http_pinned(
+        &self,
+        req: oms_contracts::HttpBrokerRequest,
+        pinned_addrs: &[std::net::SocketAddr],
+    ) -> Result<oms_contracts::HttpBrokerResponse, SdkError> {
+        let call_index = self.pinned_calls.fetch_add(1, Ordering::SeqCst);
+        self.captured
+            .lock()
+            .unwrap()
+            .push((req.clone(), pinned_addrs.to_vec()));
+        (self.responder)(call_index, &req, pinned_addrs)
+    }
+}
+
+#[derive(Debug)]
+struct BadPortResolver;
+
+#[async_trait::async_trait]
+impl oms_tool_forge::ForgeDnsResolver for BadPortResolver {
+    async fn resolve(
+        &self,
+        _host: &str,
+        _port: u16,
+    ) -> Result<Vec<std::net::SocketAddr>, ForgeError> {
+        Ok(vec![std::net::SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(140, 82, 121, 6)),
+            80,
+        )])
+    }
+}
+
+#[tokio::test]
+async fn credentialed_forge_transport_rejects_dns_rebinding_from_public_to_private_without_sending()
+{
+    let public_github_ip = IpAddr::V4(Ipv4Addr::new(140, 82, 121, 6));
+    let public_gitlab_ip = IpAddr::V4(Ipv4Addr::new(172, 65, 251, 78));
+
+    // Real local listener representing an internal service that must NEVER receive a packet if
+    // DNS rebinds from public to loopback after validation.
+    let private_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let private_port = private_listener.local_addr().unwrap().port();
+    let private_listener_hits = Arc::new(AtomicUsize::new(0));
+    let listener_hits_task = Arc::clone(&private_listener_hits);
+    let listener_task = tokio::spawn(async move {
+        while let Ok((_stream, _peer)) = private_listener.accept().await {
+            listener_hits_task.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    // 1. Unpinned broker fails closed across private RFC 1918, loopback, and cloud metadata
+    //    connection-time DNS rebinding answers — the credentialed request is NEVER sent and
+    //    never retried.
+    for (label, rebind_ip) in [
+        ("rfc1918_private", IpAddr::V4(Ipv4Addr::new(10, 0, 0, 42))),
+        ("loopback", IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        (
+            "cloud_metadata",
+            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+        ),
+    ] {
+        let resolver = Arc::new(RebindingDnsResolver::from_sequence(vec![
+            vec![public_github_ip],
+            vec![rebind_ip],
+        ]));
+        let broker = Arc::new(UnpinnedRebindingBroker {
+            resolver: Arc::clone(&resolver),
+            unpinned_calls: AtomicUsize::new(0),
+            private_send_attempts: AtomicUsize::new(0),
+            loopback_probe_port: Some(private_port),
+        });
+        let handle = SecretHandleId::new("gh-rebind-token").unwrap();
+        let policy = ForgeOriginPolicy::github_default(Some(SecretBinding::github_bearer(handle)))
+            .with_resolver(Arc::clone(&resolver) as Arc<dyn oms_tool_forge::ForgeDnsResolver>);
+        let retry_policy = RetryPolicy::default().with_max_attempts(3);
+        let transport = Arc::new(
+            ForgeTransport::new(
+                Arc::clone(&broker) as Arc<dyn oms_sdk::HttpCredentialBroker>,
+                policy.clone(),
+            )
+            .with_retry_policy(retry_policy)
+            .with_sleeper(Arc::new(InstantRetrySleeper)),
+        );
+        let github_tool = GitHubTool::new(transport, GitHubConfig::new(policy));
+
+        let err = github_tool
+            .execute(
+                mock_invocation("github", json!({ "op": "repo_get", "repo": "acme/widget" })),
+                mock_ctx(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "expected CapabilityDenied for unpinned broker under {label} rebinding, got {err:?}"
+        );
+        assert_eq!(
+            broker.unpinned_calls.load(Ordering::SeqCst),
+            0,
+            "unpinned execute_http must never be invoked ({label})"
+        );
+        assert_eq!(
+            broker.private_send_attempts.load(Ordering::SeqCst),
+            0,
+            "request must never be sent to rebound {label} IP"
+        );
+        assert_eq!(
+            resolver.lookup_count(),
+            1,
+            "connection-time DNS lookup must never execute when pinning fails closed ({label})"
+        );
+    }
+    assert_eq!(
+        private_listener_hits.load(Ordering::SeqCst),
+        0,
+        "loopback listener must never receive any connection during DNS rebinding"
+    );
+
+    // 2. Credentialed GitLabTool also fails closed when broker lacks execute_http_pinned.
+    let gl_resolver = Arc::new(RebindingDnsResolver::from_sequence(vec![
+        vec![public_gitlab_ip],
+        vec![IpAddr::V4(Ipv4Addr::new(10, 20, 30, 40))],
+    ]));
+    let gl_unpinned = Arc::new(UnpinnedRebindingBroker {
+        resolver: Arc::clone(&gl_resolver),
+        unpinned_calls: AtomicUsize::new(0),
+        private_send_attempts: AtomicUsize::new(0),
+        loopback_probe_port: None,
+    });
+    let gl_handle = SecretHandleId::new("gl-rebind-token").unwrap();
+    let gl_policy =
+        ForgeOriginPolicy::gitlab_default(Some(SecretBinding::gitlab_private_token(gl_handle)))
+            .with_resolver(Arc::clone(&gl_resolver) as Arc<dyn oms_tool_forge::ForgeDnsResolver>);
+    let gl_transport = Arc::new(ForgeTransport::new(
+        Arc::clone(&gl_unpinned) as Arc<dyn oms_sdk::HttpCredentialBroker>,
+        gl_policy.clone(),
+    ));
+    let gitlab_tool = GitLabTool::new(gl_transport, GitLabConfig::new(gl_policy));
+    let gl_err = gitlab_tool
+        .execute(
+            mock_invocation(
+                "gitlab",
+                json!({ "op": "repo_get", "project": "acme/widget" }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(gl_err, SdkError::CapabilityDenied(_)),
+        "expected CapabilityDenied for GitLab unpinned broker, got {gl_err:?}"
+    );
+    assert_eq!(gl_unpinned.unpinned_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(gl_unpinned.private_send_attempts.load(Ordering::SeqCst), 0);
+    assert_eq!(gl_resolver.lookup_count(), 1);
+
+    // 3. Pinning-capable broker receives ONLY the validated public socket addresses (never the
+    //    connection-time private DNS rebind answer), even across retries.
+    let retry_resolver = Arc::new(RebindingDnsResolver::from_sequence(vec![
+        vec![public_github_ip, IpAddr::V4(Ipv4Addr::new(140, 82, 121, 7))],
+        vec![IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))],
+    ]));
+    let pinned_broker = Arc::new(RecordingPinnedBroker::new(Arc::new(
+        move |attempt, req, pinned_addrs| {
+            for addr in pinned_addrs {
+                assert!(
+                    validate_forge_ip(addr.ip(), false, false).is_ok(),
+                    "pinned_addrs must contain only validated public IPs, got {addr}"
+                );
+            }
+            if attempt == 0 {
+                Ok(oms_contracts::HttpBrokerResponse {
+                    status: 503,
+                    headers: BTreeMap::new(),
+                    body: br#"{"message":"transient"}"#.to_vec(),
+                    final_url: req.url.clone(),
+                    redirect_count: 0,
+                })
+            } else {
+                Ok(oms_contracts::HttpBrokerResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: br#"{"full_name":"acme/pinned"}"#.to_vec(),
+                    final_url: req.url.clone(),
+                    redirect_count: 0,
+                })
+            }
+        },
+    )));
+    let github_retry_handle = SecretHandleId::new("gh-pinned-retry-token").unwrap();
+    let pinned_policy = ForgeOriginPolicy::github_default(Some(SecretBinding::github_bearer(
+        github_retry_handle.clone(),
+    )))
+    .with_resolver(Arc::clone(&retry_resolver) as Arc<dyn oms_tool_forge::ForgeDnsResolver>);
+    let pinned_transport = Arc::new(
+        ForgeTransport::new(
+            Arc::clone(&pinned_broker) as Arc<dyn oms_sdk::HttpCredentialBroker>,
+            pinned_policy.clone(),
+        )
+        .with_retry_policy(RetryPolicy::default().with_max_attempts(3))
+        .with_sleeper(Arc::new(InstantRetrySleeper)),
+    );
+    let pinned_github = GitHubTool::new(pinned_transport, GitHubConfig::new(pinned_policy));
+    let out = pinned_github
+        .execute(
+            mock_invocation("github", json!({ "op": "repo_get", "repo": "acme/pinned" })),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(output_text(&out).contains("# acme/pinned"));
+    assert_eq!(pinned_broker.unpinned_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(pinned_broker.pinned_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        retry_resolver.lookup_count(),
+        1,
+        "retries must reuse the validated pinned addresses without re-resolving DNS"
+    );
+    let expected_pinned = vec![
+        std::net::SocketAddr::new(public_github_ip, 443),
+        std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::new(140, 82, 121, 7)), 443),
+    ];
+    {
+        let captured = pinned_broker.captured.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        for (req, addrs) in captured.iter() {
+            assert_eq!(addrs, &expected_pinned);
+            assert_eq!(req.redirect_policy, RedirectPolicy::DenyAll);
+            assert_eq!(req.secret_handle.as_ref(), Some(&github_retry_handle));
+        }
+    }
+
+    // 3b. Credentialed GitLabTool also dispatches multi-IP validated pinned_addrs exclusively
+    //     through execute_http_pinned without calling execute_http or triggering lookup #2.
+    let gl_pinned_resolver = Arc::new(RebindingDnsResolver::from_sequence(vec![
+        vec![
+            public_gitlab_ip,
+            IpAddr::V4(Ipv4Addr::new(172, 65, 251, 79)),
+        ],
+        vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+    ]));
+    let gl_pinned_broker = Arc::new(RecordingPinnedBroker::new(Arc::new(
+        |_attempt, req, pinned_addrs| {
+            for addr in pinned_addrs {
+                assert!(
+                    validate_forge_ip(addr.ip(), false, false).is_ok(),
+                    "GitLab pinned_addrs must contain only validated public IPs, got {addr}"
+                );
+            }
+            Ok(oms_contracts::HttpBrokerResponse {
+                status: 200,
+                headers: BTreeMap::new(),
+                body: br#"{"path_with_namespace":"acme/gitlab-pinned"}"#.to_vec(),
+                final_url: req.url.clone(),
+                redirect_count: 0,
+            })
+        },
+    )));
+    let gl_pinned_handle = SecretHandleId::new("gl-pinned-token").unwrap();
+    let gl_pinned_policy = ForgeOriginPolicy::gitlab_default(Some(
+        SecretBinding::gitlab_private_token(gl_pinned_handle.clone()),
+    ))
+    .with_resolver(Arc::clone(&gl_pinned_resolver) as Arc<dyn oms_tool_forge::ForgeDnsResolver>);
+    let gl_pinned_transport = Arc::new(ForgeTransport::new(
+        Arc::clone(&gl_pinned_broker) as Arc<dyn oms_sdk::HttpCredentialBroker>,
+        gl_pinned_policy.clone(),
+    ));
+    let gl_pinned_tool = GitLabTool::new(gl_pinned_transport, GitLabConfig::new(gl_pinned_policy));
+    let gl_pinned_out = gl_pinned_tool
+        .execute(
+            mock_invocation(
+                "gitlab",
+                json!({ "op": "repo_get", "project": "acme/gitlab-pinned" }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(output_text(&gl_pinned_out).contains("# acme/gitlab-pinned"));
+    assert_eq!(gl_pinned_broker.unpinned_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(gl_pinned_broker.pinned_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(gl_pinned_resolver.lookup_count(), 1);
+    {
+        let gl_captured = gl_pinned_broker.captured.lock().unwrap();
+        assert_eq!(
+            gl_captured[0].1,
+            vec![
+                std::net::SocketAddr::new(public_gitlab_ip, 443),
+                std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 65, 251, 79)), 443),
+            ]
+        );
+        assert_eq!(gl_captured[0].0.redirect_policy, RedirectPolicy::DenyAll);
+        assert_eq!(
+            gl_captured[0].0.secret_handle.as_ref(),
+            Some(&gl_pinned_handle)
+        );
+    }
+
+    // 4. Paginated multi-page request re-validates every page and blocks page 2 before reaching
+    //    the broker if DNS rebinds to cloud metadata between page 1 and page 2.
+    let paged_resolver = Arc::new(RebindingDnsResolver::from_sequence(vec![
+        vec![public_github_ip],
+        vec![IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))],
+    ]));
+    let paged_broker = Arc::new(RecordingPinnedBroker::new(Arc::new(
+        |_attempt, req, _addrs| {
+            let mut headers = BTreeMap::new();
+            headers.insert(
+                "link".to_owned(),
+                "<https://api.github.com/repos/acme/paged/issues?page=2>; rel=\"next\"".to_owned(),
+            );
+            Ok(oms_contracts::HttpBrokerResponse {
+                status: 200,
+                headers,
+                body: serde_json::to_vec(&json!([
+                    { "number": 1, "title": "Page 1 issue", "state": "open" }
+                ]))
+                .unwrap(),
+                final_url: req.url.clone(),
+                redirect_count: 0,
+            })
+        },
+    )));
+    let paged_policy = ForgeOriginPolicy::github_default(Some(SecretBinding::github_bearer(
+        SecretHandleId::new("gh-paged-token").unwrap(),
+    )))
+    .with_resolver(Arc::clone(&paged_resolver) as Arc<dyn oms_tool_forge::ForgeDnsResolver>);
+    let paged_transport = Arc::new(ForgeTransport::new(
+        Arc::clone(&paged_broker) as Arc<dyn oms_sdk::HttpCredentialBroker>,
+        paged_policy.clone(),
+    ));
+    let paged_tool = GitHubTool::new(
+        paged_transport,
+        GitHubConfig::new(paged_policy).with_pagination(PaginationLimits::new(1, 3, 10)),
+    );
+    let paged_err = paged_tool
+        .execute(
+            mock_invocation(
+                "github",
+                json!({ "op": "issue_list", "repo": "acme/paged", "limit": 5 }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(paged_err, SdkError::CapabilityDenied(_)),
+        "expected CapabilityDenied when page 2 DNS rebinds to metadata IP, got {paged_err:?}"
+    );
+    assert_eq!(paged_broker.unpinned_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        paged_broker.pinned_calls.load(Ordering::SeqCst),
+        1,
+        "page 2 must fail closed before reaching the broker"
+    );
+
+    // 5. Resolver returning empty addresses or mismatched port fails closed before reaching broker.
+    let empty_resolver = Arc::new(RebindingDnsResolver::from_sequence(vec![Vec::new()]));
+    let unused_broker = Arc::new(RecordingPinnedBroker::new(Arc::new(|_, _, _| {
+        panic!("broker must never be called when validation fails")
+    })));
+    let empty_policy = ForgeOriginPolicy::github_default(None).with_resolver(empty_resolver);
+    let empty_transport = ForgeTransport::new(
+        Arc::clone(&unused_broker) as Arc<dyn oms_sdk::HttpCredentialBroker>,
+        empty_policy,
+    );
+    let empty_err = empty_transport
+        .send(
+            oms_tool_forge::ForgeKind::GitHub,
+            ForgeRequest {
+                method: ForgeHttpMethod::Get,
+                url: Url::parse("https://api.github.com/repos/acme/widget").unwrap(),
+                headers: BTreeMap::new(),
+                body: Vec::new(),
+                secret: None,
+                timeout_ms: 5_000,
+                epochs: oms_tool_forge::ForgeFencingEpochs::default(),
+            },
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            empty_err,
+            ForgeError::OriginDenied {
+                kind: ForgeHostViolationKind::DnsResolutionFailed,
+                ..
+            }
+        ),
+        "expected DnsResolutionFailed for empty DNS result, got {empty_err:?}"
+    );
+
+    let bad_port_policy =
+        ForgeOriginPolicy::github_default(None).with_resolver(Arc::new(BadPortResolver));
+    let bad_port_transport = ForgeTransport::new(
+        Arc::clone(&unused_broker) as Arc<dyn oms_sdk::HttpCredentialBroker>,
+        bad_port_policy,
+    );
+    let bad_port_err = bad_port_transport
+        .send(
+            oms_tool_forge::ForgeKind::GitHub,
+            ForgeRequest {
+                method: ForgeHttpMethod::Get,
+                url: Url::parse("https://api.github.com/repos/acme/widget").unwrap(),
+                headers: BTreeMap::new(),
+                body: Vec::new(),
+                secret: None,
+                timeout_ms: 5_000,
+                epochs: oms_tool_forge::ForgeFencingEpochs::default(),
+            },
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            bad_port_err,
+            ForgeError::OriginDenied {
+                kind: ForgeHostViolationKind::InvalidAuthority,
+                ..
+            }
+        ),
+        "expected InvalidAuthority for mismatched resolver port, got {bad_port_err:?}"
+    );
+    assert_eq!(unused_broker.pinned_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(unused_broker.unpinned_calls.load(Ordering::SeqCst), 0);
+
+    listener_task.abort();
+}
+
+#[tokio::test]
+async fn scoped_and_keyless_brokers_enforce_pinned_dispatch_and_reject_invalid_pins() {
+    use oms_sdk::HttpCredentialBroker as _;
+
+    let raw_token = "ghp_PinnedScopedBrokerToken123456";
+    let expected_auth = format!("Bearer {raw_token}");
+    let expected_auth_srv = expected_auth.clone();
+
+    let (base_url, recorded, server) = spawn_mock_server(Arc::new(move |req| {
+        if req.target == "/repos/acme/scoped" {
+            if req.headers.get("authorization").map(String::as_str)
+                != Some(expected_auth_srv.as_str())
+            {
+                return MockReply::json("401 Unauthorized", &json!({ "message": "missing auth" }));
+            }
+            return MockReply::json("200 OK", &json!({ "full_name": "acme/scoped" }));
+        }
+        if req.target == "/repos/acme/keyless" {
+            return MockReply::json("200 OK", &json!({ "full_name": "acme/keyless" }));
+        }
+        MockReply::json("404 Not Found", &json!({ "target": req.target }))
+    }))
+    .await;
+
+    let port = Url::parse(&base_url).unwrap().port().unwrap();
+    let localhost_origin_url = format!("http://localhost:{port}");
+
+    // 1. Real ScopedHttpCredentialBroker executes pinned domain dispatch (`localhost` ->
+    //    `127.0.0.1`) with single DNS lookup (ignoring second rebinding answer) and injects auth.
+    let scoped_resolver = Arc::new(RebindingDnsResolver::from_sequence(vec![
+        vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        vec![IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))],
+    ]));
+    let scoped_broker =
+        Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap());
+    let handle = SecretHandleId::new("gh-localhost-pinned").unwrap();
+    scoped_broker
+        .register_secret(
+            github_broker_secret_entry(
+                handle.clone(),
+                raw_token,
+                vec![localhost_origin_url.clone()],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let scoped_origin = AllowedForgeOrigin::for_local_test(
+        &localhost_origin_url,
+        "",
+        Some(SecretBinding::github_bearer(handle)),
+    )
+    .unwrap();
+    let scoped_policy = ForgeOriginPolicy::new(scoped_origin)
+        .with_resolver(Arc::clone(&scoped_resolver) as Arc<dyn oms_tool_forge::ForgeDnsResolver>);
+    let scoped_tool =
+        GitHubTool::with_scoped_broker(scoped_broker, GitHubConfig::new(scoped_policy));
+    let scoped_out = scoped_tool
+        .execute(
+            mock_invocation("github", json!({ "op": "repo_get", "repo": "acme/scoped" })),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(output_text(&scoped_out).contains("# acme/scoped"));
+    assert_eq!(scoped_resolver.lookup_count(), 1);
+    {
+        let log = recorded.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!(
+            log[0].headers.get("authorization").map(String::as_str),
+            Some(expected_auth.as_str())
+        );
+        assert_eq!(
+            log[0].headers.get("host").map(String::as_str),
+            Some(format!("localhost:{port}").as_str())
+        );
+    }
+
+    // 2. Unauthenticated ForgeTransport (`ReqwestKeylessBroker`) dispatches via
+    //    `execute_http_pinned` with a single DNS lookup (no second lookup inside keyless broker).
+    let keyless_resolver = Arc::new(RebindingDnsResolver::from_sequence(vec![
+        vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        vec![IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))],
+    ]));
+    let keyless_origin =
+        AllowedForgeOrigin::for_local_test(&localhost_origin_url, "", None).unwrap();
+    let keyless_policy = ForgeOriginPolicy::new(keyless_origin)
+        .with_resolver(Arc::clone(&keyless_resolver) as Arc<dyn oms_tool_forge::ForgeDnsResolver>);
+    let keyless_tool = GitHubTool::new(
+        Arc::new(ForgeTransport::unauthenticated(keyless_policy.clone())),
+        GitHubConfig::new(keyless_policy),
+    );
+    let keyless_out = keyless_tool
+        .execute(
+            mock_invocation(
+                "github",
+                json!({ "op": "repo_get", "repo": "acme/keyless" }),
+            ),
+            mock_ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(output_text(&keyless_out).contains("# acme/keyless"));
+    assert_eq!(
+        keyless_resolver.lookup_count(),
+        1,
+        "ReqwestKeylessBroker::execute_http_pinned must not perform a second DNS lookup"
+    );
+
+    // 3. Direct ReqwestKeylessBroker::execute_http_pinned fails closed on empty, private/metadata,
+    //    mismatched-port, mismatched-literal, non-DenyAll, and credentialed requests.
+    let strict_keyless = oms_tool_forge::ReqwestKeylessBroker::new(
+        ForgeOriginPolicy::github_default(None),
+        64 * 1024,
+    );
+    let make_req =
+        |url: &str, secret_handle: Option<SecretHandleId>, redirect_policy: RedirectPolicy| {
+            oms_contracts::HttpBrokerRequest {
+                method: "GET".to_owned(),
+                url: url.to_owned(),
+                headers: BTreeMap::new(),
+                body: Vec::new(),
+                secret_handle,
+                credential_header: None,
+                credential_prefix: None,
+                credential_scope: None,
+                redirect_policy,
+                timeout_ms: 5_000,
+                lease_epoch: LeaseEpoch::initial(),
+                policy_epoch: PolicyEpoch::initial(),
+                capability_epoch: CapabilityEpoch::initial(),
+            }
+        };
+
+    // Empty pinned_addrs fails closed without falling back to execute_http.
+    let empty_err = strict_keyless
+        .execute_http_pinned(
+            make_req(
+                "https://api.github.com/repos/acme/widget",
+                None,
+                RedirectPolicy::DenyAll,
+            ),
+            &[],
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(empty_err, SdkError::InvalidArgument(_)),
+        "expected InvalidArgument for empty pinned_addrs, got {empty_err:?}"
+    );
+
+    // Private, loopback, metadata, and IPv4-mapped IPv6 pinned addrs all fail closed.
+    for blocked_ip in [
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+        IpAddr::V6("::ffff:127.0.0.1".parse::<Ipv6Addr>().unwrap()),
+    ] {
+        let err = strict_keyless
+            .execute_http_pinned(
+                make_req(
+                    "https://api.github.com/repos/acme/widget",
+                    None,
+                    RedirectPolicy::DenyAll,
+                ),
+                &[std::net::SocketAddr::new(blocked_ip, 443)],
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "expected CapabilityDenied for blocked pinned IP {blocked_ip}, got {err:?}"
+        );
+    }
+
+    // Mismatched port fails closed.
+    let port_err = strict_keyless
+        .execute_http_pinned(
+            make_req(
+                "https://api.github.com/repos/acme/widget",
+                None,
+                RedirectPolicy::DenyAll,
+            ),
+            &[std::net::SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(140, 82, 121, 6)),
+                8443,
+            )],
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(port_err, SdkError::InvalidArgument(_)),
+        "expected InvalidArgument for mismatched pinned port, got {port_err:?}"
+    );
+
+    // Mismatched IP literal host fails closed.
+    let literal_broker = oms_tool_forge::ReqwestKeylessBroker::new(
+        ForgeOriginPolicy::new(AllowedForgeOrigin::for_local_test(&base_url, "", None).unwrap()),
+        64 * 1024,
+    );
+    let literal_err = literal_broker
+        .execute_http_pinned(
+            make_req(
+                &format!("{base_url}/repos/acme/keyless"),
+                None,
+                RedirectPolicy::DenyAll,
+            ),
+            &[std::net::SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+                port,
+            )],
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(literal_err, SdkError::InvalidArgument(_)),
+        "expected InvalidArgument for mismatched IP literal pin, got {literal_err:?}"
+    );
+
+    // Secret handle or non-DenyAll redirect policy fails closed on keyless broker.
+    let cred_err = strict_keyless
+        .execute_http_pinned(
+            make_req(
+                "https://api.github.com/repos/acme/widget",
+                Some(SecretHandleId::new("gh-denied").unwrap()),
+                RedirectPolicy::DenyAll,
+            ),
+            &[std::net::SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(140, 82, 121, 6)),
+                443,
+            )],
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(cred_err, SdkError::CapabilityDenied(_)),
+        "expected CapabilityDenied for secret_handle on keyless broker, got {cred_err:?}"
+    );
+
+    let redirect_err = strict_keyless
+        .execute_http_pinned(
+            make_req(
+                "https://api.github.com/repos/acme/widget",
+                None,
+                RedirectPolicy::SameOriginOnly,
+            ),
+            &[std::net::SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(140, 82, 121, 6)),
+                443,
+            )],
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(redirect_err, SdkError::CapabilityDenied(_)),
+        "expected CapabilityDenied for SameOriginOnly on keyless broker, got {redirect_err:?}"
+    );
+
+    server.abort();
+}
